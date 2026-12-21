@@ -1,0 +1,75 @@
+import stat
+import zipfile
+
+import pytest
+
+from spec_agent.citations import check_section
+from spec_agent.repo import RepoError, RepoExplorer, extract_zip, normalize_repo
+
+
+def make_zip(path, entries, symlink=None):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+        if symlink:
+            info = zipfile.ZipInfo(symlink)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(info, "/etc/passwd")
+
+
+@pytest.fixture
+def explorer(tmp_path):
+    zip_path = tmp_path / "repo.zip"
+    make_zip(
+        zip_path,
+        {
+            "owner-repo-abc/README.md": "# Titre\nligne 2\nligne 3\n",
+            "owner-repo-abc/src/app.py": "import os\n\ndef main():\n    return os.getcwd()\n",
+            "owner-repo-abc/node_modules/x/index.js": "ignored",
+            "owner-repo-abc/../../evil.txt": "evil",
+            "owner-repo-abc/bin.dat": b"\0\1\2",
+        },
+        symlink="owner-repo-abc/link",
+    )
+    return RepoExplorer(extract_zip(zip_path, tmp_path / "repo"))
+
+
+def test_extract_strips_root_and_blocks_escape(explorer, tmp_path):
+    assert (explorer.root / "README.md").is_file()
+    assert not (tmp_path / "evil.txt").exists()
+    assert not (explorer.root.parent / "evil.txt").exists()
+    assert not (explorer.root / "link").exists()
+
+
+def test_tools(explorer):
+    listing = explorer.list_dir(".")
+    assert "src/" in listing and "node_modules" not in listing
+    content = explorer.read_file("src/app.py", 3, 4)
+    assert "lignes 3-4 sur 4" in content and "    3| def main():" in content
+    assert "src/app.py:3:" in explorer.search_code(r"def \w+", "*.py")
+    assert explorer.find_files("*.py") == "src/app.py"
+    assert "binaire" in explorer.read_file("bin.dat")
+    with pytest.raises(RepoError):
+        explorer.resolve("../outside")
+
+
+def test_citation_checks(explorer):
+    markdown = (
+        "Ok [README.md:L1-L3] et [src/app.py:L3].\n"
+        "Faux [README.md:L2-L99] et [absent.py:L1].\n"
+        "> ⚠️ **Incertain** : à vérifier.\n"
+        "```mermaid\nflowchart LR\n  a --> b\n```\n"
+        "```mermaid\npas un diagramme\n```\n"
+    )
+    checks = check_section(markdown, explorer)
+    assert checks["citations"] == 4
+    assert len(checks["invalid_citations"]) == 2
+    assert checks["uncertainties"] == 1
+    assert checks["mermaid_blocks"] == 2 and len(checks["mermaid_issues"]) == 1
+
+
+def test_normalize_repo():
+    assert normalize_repo("https://github.com/pallets/click.git") == "pallets/click"
+    assert normalize_repo("pallets/click") == "pallets/click"
+    with pytest.raises(RepoError):
+        normalize_repo("not a repo")

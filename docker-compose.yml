@@ -1,0 +1,144 @@
+name: spec-agent
+
+x-app-env: &app-env
+  # Hatchet (auto-hébergé, sans TLS en local)
+  HATCHET_CLIENT_TOKEN_FILE: /shared/hatchet-token
+  HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
+  HATCHET_CLIENT_SERVER_URL: http://hatchet-lite:8888
+  HATCHET_CLIENT_TLS_STRATEGY: none
+  # S3 local (remplacé par le vrai S3 en cible : retirer S3_ENDPOINT_URL)
+  S3_ENDPOINT_URL: http://s3:9000
+  S3_BUCKET: spec-agent
+  AWS_ACCESS_KEY_ID: specagent
+  AWS_SECRET_ACCESS_KEY: specagent-secret
+  AWS_REGION: us-east-1
+  # Modèle via LiteLLM
+  LLM_MODEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_API_BASE: ${LLM_API_BASE:-}
+  LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8000}
+  GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+  SPEC_LANGUAGE: ${SPEC_LANGUAGE:-français}
+  WORKER_SLOTS: ${WORKER_SLOTS:-4}
+
+x-hatchet-env: &hatchet-env
+  DATABASE_URL: postgresql://hatchet:hatchet@postgres:5432/hatchet?sslmode=disable
+  SERVER_AUTH_COOKIE_DOMAIN: localhost
+  SERVER_AUTH_COOKIE_INSECURE: "t"
+  SERVER_GRPC_BIND_ADDRESS: 0.0.0.0
+  SERVER_GRPC_INSECURE: "t"
+  SERVER_GRPC_BROADCAST_ADDRESS: localhost:7077
+  SERVER_GRPC_PORT: "7077"
+  SERVER_URL: http://localhost:8888
+  # Local uniquement : tout compte créé est considéré comme vérifié.
+  SERVER_AUTH_SET_EMAIL_VERIFIED: "t"
+  SERVER_INTERNAL_CLIENT_INTERNAL_GRPC_BROADCAST_ADDRESS: localhost:7077
+
+services:
+  postgres:
+    image: postgres:15.6
+    command: postgres -c 'max_connections=200'
+    environment:
+      POSTGRES_USER: hatchet
+      POSTGRES_PASSWORD: hatchet
+      POSTGRES_DB: hatchet
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d hatchet -U hatchet"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  hatchet-lite:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
+    ports:
+      - "8888:8888" # interface web : admin@example.com / Admin123!!
+      - "7077:7077" # gRPC
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *hatchet-env
+    volumes:
+      - hatchet_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8888/api/ready || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # Crée une fois le token d'API du worker et le dépose dans un volume partagé.
+  hatchet-token:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
+    depends_on:
+      hatchet-lite:
+        condition: service_healthy
+    environment: *hatchet-env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -s /shared/hatchet-token ]; then echo "token déjà présent"; exit 0; fi
+        /hatchet-admin token create --config /config --name spec-agent --expiresIn 8760h \
+          --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52 | tail -n 1 > /shared/hatchet-token.tmp \
+          && [ -s /shared/hatchet-token.tmp ] \
+          && mv /shared/hatchet-token.tmp /shared/hatchet-token \
+          && chmod 644 /shared/hatchet-token && echo "token créé"
+    volumes:
+      - hatchet_config:/config
+      - shared:/shared
+
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: specagent
+      RUSTFS_SECRET_KEY: specagent-secret
+    ports:
+      - "9000:9000" # API S3
+      - "9001:9001" # console web
+    volumes:
+      - s3_data:/data
+
+  worker:
+    build: .
+    image: spec-agent:local
+    depends_on:
+      hatchet-token:
+        condition: service_completed_successfully
+      s3:
+        condition: service_started
+    environment: *app-env
+    volumes:
+      - shared:/shared:ro
+      - work:/work
+    restart: unless-stopped
+
+  # Lancement à la demande : docker compose run --rm cli generate --repo owner/name
+  cli:
+    image: spec-agent:local
+    profiles: ["cli"]
+    depends_on:
+      worker:
+        condition: service_started
+    environment: *app-env
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["spec-agent"]
+    volumes:
+      - shared:/shared:ro
+      - ./out:/out
+      - ./templates:/app/templates:ro
+
+  # Faux modèle pour tester le câblage sans clé : docker compose --profile mock up -d
+  mock-llm:
+    image: python:3.12-slim
+    profiles: ["mock"]
+    command: ["python", "/srv/server.py"]
+    volumes:
+      - ./mock_llm/server.py:/srv/server.py:ro
+
+volumes:
+  postgres_data:
+  hatchet_config:
+  shared:
+  s3_data:
+  work:

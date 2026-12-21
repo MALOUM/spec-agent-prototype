@@ -1,0 +1,133 @@
+"""Faux serveur compatible OpenAI pour tester le pipeline sans clé de modèle.
+
+Il joue un scénario fixe : il demande `list_dir`, puis `read_file` sur un fichier
+trouvé, puis renvoie une section qui cite les lignes lues. Le contenu n'a aucune
+valeur : seul le câblage (outils, citations, Mermaid, assemblage) est exercé.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return ""
+
+
+def decide(messages: list[dict]) -> dict:
+    tool_results = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
+    user_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "user")
+
+    if not tool_results:
+        return {"tool": "list_dir", "args": {"path": ".", "depth": 1}}
+
+    if len(tool_results) == 1:
+        files = re.findall(r"^(\S+) \(\d+ o\)$", tool_results[0], re.MULTILINE)
+        readme = next((f for f in files if f.lower().startswith("readme")), None)
+        target = readme or (files[0] if files else "README.md")
+        return {"tool": "read_file", "args": {"path": target, "start_line": 1, "end_line": 12}}
+
+    header = re.search(r"^# (\S+) — lignes (\d+)-(\d+) sur \d+", tool_results[-1], re.MULTILINE)
+    title = re.search(r"Section à rédiger : « (.+?) »", user_text)
+    name = title.group(1) if title else "Section"
+    lines = [f"### {name} (réponse simulée)", ""]
+    if header:
+        path, first, last = header.groups()
+        lines.append(f"Le fichier `{path}` a été lu par le modèle simulé [{path}:L{first}-L{last}].")
+    else:
+        lines.append("> ⚠️ **Incertain** : aucun fichier n'a pu être lu par le modèle simulé.")
+    if "Retour du relecteur" in user_text:
+        lines += ["", "Cette version tient compte du retour du relecteur."]
+    lines += [
+        "",
+        "```mermaid",
+        "flowchart LR",
+        '    repo["Depot"] --> agent["Agent"] --> spec["Spec"]',
+        "```",
+        "",
+        "> ⚠️ **Incertain** : contenu produit par le faux modèle de test, sans analyse réelle.",
+    ]
+    return {"text": "\n".join(lines)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # journal minimal
+        print(f"mock-llm: {fmt % args}", flush=True)
+
+    def do_GET(self):
+        self._json(200, {"status": "ok"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if not self.path.rstrip("/").endswith("/chat/completions"):
+            self._json(404, {"error": {"message": f"chemin inconnu : {self.path}"}})
+            return
+        decision = decide(body.get("messages", []))
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        model = body.get("model", "mock")
+        usage = {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+
+        if "tool" in decision:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": f"call_{uuid.uuid4().hex[:12]}",
+                        "type": "function",
+                        "function": {"name": decision["tool"], "arguments": json.dumps(decision["args"])},
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": decision["text"]}
+            finish = "stop"
+
+        base = {"id": completion_id, "created": int(time.time()), "model": model}
+        if not body.get("stream"):
+            self._json(
+                200,
+                {**base, "object": "chat.completion", "usage": usage,
+                 "choices": [{"index": 0, "message": message, "finish_reason": finish}]},
+            )
+            return
+
+        chunk = {**base, "object": "chat.completion.chunk"}
+        events = [
+            {**chunk, "choices": [{"index": 0, "delta": message, "finish_reason": None}]},
+            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+            {**chunk, "choices": [], "usage": usage},
+        ]
+        payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+        data = payload.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, status: int, obj: dict) -> None:
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+if __name__ == "__main__":
+    print("mock-llm: écoute sur :8080", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
