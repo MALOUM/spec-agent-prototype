@@ -149,12 +149,13 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
 
     annex = [
         "## Annexe — Vérification automatique",
+        "",
         "| Section | Identifiant | Version | Citations | Citations invalides | Incertitudes | Diagrammes |",
         "|---|---|---|---|---|---|---|",
         *rows,
         "",
         "Pour régénérer une section après relecture : "
-        f"`spec-agent regenerate --run-id {run_id} --section <identifiant> --feedback \"…\"`.",
+        f"`docker compose run --rm cli regenerate --run-id {run_id} --section <identifiant> --feedback \"…\"`.",
     ]
     if problems:
         annex += ["", "### Points à corriger", *problems]

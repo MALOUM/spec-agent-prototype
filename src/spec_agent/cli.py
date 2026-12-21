@@ -63,7 +63,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     print(f"Run {run_id} lancé. Suivi : http://localhost:8888 (admin@example.com / Admin123!!)")
     if args.no_wait:
         generate_spec.run(payload, wait_for_result=False)
-        print(f"Récupération plus tard : spec-agent fetch --run-id {run_id}")
+        print(f"Récupération plus tard : docker compose run --rm cli fetch --run-id {run_id}")
         return 0
     generate_spec.run(payload)
     return cmd_fetch(argparse.Namespace(run_id=run_id, out=args.out))
@@ -121,7 +121,8 @@ def main() -> None:
         sys.exit(130)
     except Exception as exc:  # message court ; le détail est dans l'interface Hatchet
         lines = [l.strip() for l in str(exc).splitlines() if l.strip() and not l.strip().startswith(("|", "+", "File ", "^"))]
-        print(f"\nÉchec : {lines[-1] if lines else type(exc).__name__}", file=sys.stderr)
+        message = lines[-1] if lines else type(exc).__name__
+        print(f"\nÉchec : {message.split('Error: ', 1)[-1]}", file=sys.stderr)
         print("Détail du run dans l'interface Hatchet (http://localhost:8888) ou `docker compose logs worker`.", file=sys.stderr)
         sys.exit(1)
 

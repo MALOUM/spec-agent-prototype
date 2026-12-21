@@ -20,6 +20,8 @@ x-app-env: &app-env
   GITHUB_TOKEN: ${GITHUB_TOKEN:-}
   SPEC_LANGUAGE: ${SPEC_LANGUAGE:-français}
   WORKER_SLOTS: ${WORKER_SLOTS:-4}
+  # LiteLLM : table des prix embarquée, pas de téléchargement au démarrage
+  LITELLM_LOCAL_MODEL_COST_MAP: "True"
 
 x-hatchet-env: &hatchet-env
   DATABASE_URL: postgresql://hatchet:hatchet@postgres:5432/hatchet?sslmode=disable
