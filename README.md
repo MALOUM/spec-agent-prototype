@@ -3,6 +3,7 @@
 Agent qui lit un dépôt GitHub et rédige une **spécification technique détaillée** en suivant un **template Markdown** fourni par l'utilisateur.
 
 - Agents : [Strands Agents](https://strandsagents.com), modèles appelés via **LiteLLM**.
+- Contexte : le dépôt est emballé une fois par [Repomix](https://repomix.com) et partagé entre les sections, avec **cache de prompt**.
 - Orchestration : **Hatchet** auto-hébergé (Hatchet Lite).
 - Stockage : S3 (RustFS en local, compatible S3). Le dépôt analysé y est déposé en **zip**.
 - Sortie : Markdown avec diagrammes **Mermaid**, **citations** des fichiers sources et **incertitudes** signalées.
@@ -49,8 +50,8 @@ docker compose run --rm cli generate --repo owner/name
 docker compose run --rm cli generate --repo owner/name --ref v2.1.0 \
   --template /app/templates/mon-template.md --language anglais
 
-# Partir d'un zip déjà déposé sur S3 (mode cible)
-docker compose run --rm cli generate --zip-key depots/mon-repo.zip
+# Partir d'un zip déjà déposé sur S3 (mode cible) ; --repo ne sert alors que de libellé
+docker compose run --rm cli generate --zip-key depots/mon-repo.zip --repo owner/name
 
 # Boucle humaine : régénérer une section avec un retour de relecture
 docker compose run --rm cli regenerate --run-id <run_id> --section architecture \
@@ -79,7 +80,7 @@ Voir [`templates/spec-template.md`](templates/spec-template.md).
 flowchart LR
     cli["CLI"] -->|"template + declenchement"| hatchet["Hatchet Lite"]
     hatchet --> ingest["ingest : zip du repo vers S3"]
-    ingest --> plan["plan : sections du template + vue d'ensemble"]
+    ingest --> plan["plan : sections du template + pack Repomix"]
     plan --> sections["write-section x N : un agent Strands par section"]
     sections --> assemble["assemble : spec.md + verification"]
     sections <-->|"LiteLLM"| llm["Modele"]
@@ -88,11 +89,37 @@ flowchart LR
 ```
 
 1. **ingest** télécharge l'archive zip du dépôt à un commit précis et la dépose sur S3 (`runs/<run_id>/repo.zip`). Avec `--zip-key`, le zip déjà présent sur S3 est utilisé tel quel.
-2. **plan** découpe le template en sections et calcule une vue d'ensemble du dépôt (arborescence, extensions).
-3. **write-section** est lancée une fois par section, en parallèle. Chaque tâche rapatrie le zip depuis S3, l'extrait sur son disque local, puis lance un agent Strands équipé de quatre outils en lecture seule : `list_dir`, `read_file`, `find_files`, `search_code`. Chaque tâche est rejouée seule en cas d'échec (2 reprises).
+2. **plan** découpe le template en sections et prépare le contexte commun avec Repomix (voir plus bas).
+3. **write-section** est lancée une fois par section. Chaque tâche rapatrie le zip et le pack depuis S3, puis lance un agent Strands équipé de quatre outils en lecture seule : `list_dir`, `read_file`, `find_files`, `search_code`. La première section tourne seule pour écrire le cache de prompt, les autres le relisent en parallèle. Chaque tâche est rejouée seule en cas d'échec (2 reprises). Une réponse coupée par la limite de tokens est continuée, pas relancée.
 4. **assemble** concatène les sections, vérifie les citations et ajoute une annexe de vérification.
 
-Tout l'état d'un run est sur S3 sous `runs/<run_id>/` : `repo.zip`, `template.md`, `plan.json`, `sections/<id>.md` et `.json`, `spec.md`, `report.json`. Un worker peut donc reprendre n'importe quelle étape sans disque partagé.
+Tout l'état d'un run est sur S3 sous `runs/<run_id>/` : `repo.zip`, `template.md`, `plan.json`, `repo-pack.md`, `sections/<id>.md` et `.json`, `spec.md`, `report.json`. Un worker peut donc reprendre n'importe quelle étape sans disque partagé.
+
+### Contexte du dépôt et cache de prompt
+
+Repomix emballe le dépôt en un seul fichier. Selon sa taille en tokens, comparée à `REPO_PACK_MAX_TOKENS` :
+
+| Mode | Quand | Ce que reçoit chaque agent |
+|---|---|---|
+| Pack complet | le dépôt entier tient dans le budget | tous les fichiers, lignes numérotées ; les outils servent rarement |
+| Carte compressée | seul le pack compressé tient, au besoin réduit au code (sans documentation ni données) | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
+| Outils seuls | rien ne tient, ou `REPO_PACK_MAX_TOKENS=0` | l'arborescence ; tout passe par les outils |
+
+Ce contexte est placé dans le prompt système, identique pour toutes les sections d'un run : il est facturé une fois en écriture de cache, puis relu à tarif réduit. Le cache est activé pour les modèles Claude (en direct ou derrière OpenRouter ou un proxy LiteLLM) et laissé au choix de Strands pour les autres.
+
+Mesures sur `pallets/itsdangerous` (49 fichiers, 7 sections, Claude Sonnet 5.5 via OpenRouter) :
+
+| | Avant (outils seuls, sans cache) | Après (pack complet + cache) |
+|---|---|---|
+| Tokens en entrée | 398 671, plein tarif | 457 042, dont 390 312 lus depuis le cache et 66 702 écrits |
+| Tokens en sortie | 42 618 | 43 881 |
+| Appels d'outils | 90 | 0 |
+| Durée | 1 min 50 | 2 min 10 |
+| Citations (invalides) | 341 (0) | 391 (0) |
+
+Sur un dépôt plus gros, `pallets/flask` (230 fichiers, 383 509 tokens en pack complet), le mode carte compressée du code (84 855 tokens) a donné : 7 sections en 2 min 10, 121 appels d'outils, 287 citations toutes valides, 7 079 627 tokens en entrée dont 6 798 803 lus depuis le cache et 280 716 écrits, 52 215 en sortie. La carte est relue à chaque appel d'outil : sans cache, ce mode coûterait très cher.
+
+Repomix est lancé avec le fichier de configuration du projet (`repomix.config.json`), jamais avec celui du dépôt analysé, et son contrôle de sécurité écarte les fichiers qui semblent contenir des secrets.
 
 ### Citations et incertitudes
 
@@ -114,10 +141,12 @@ Tout l'état d'un run est sur S3 sous `runs/<run_id>/` : `repo.zip`, `template.m
 | `LLM_MODEL` | Identifiant LiteLLM du modèle | `anthropic/claude-sonnet-5-5` |
 | `LLM_API_KEY` | Clé du fournisseur ou du proxy LiteLLM | (vide) |
 | `LLM_API_BASE` | URL d'un proxy LiteLLM ou d'un endpoint compatible OpenAI | (vide) |
-| `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `8000` |
+| `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `16000` |
 | `GITHUB_TOKEN` | Token pour les repos privés | (vide) |
 | `SPEC_LANGUAGE` | Langue de rédaction | `français` |
 | `WORKER_SLOTS` | Sections rédigées en parallèle | `4` |
+| `REPO_PACK_MAX_TOKENS` | Budget du pack Repomix (0 pour le désactiver) | `120000` |
+| `PROMPT_CACHE` | Cache de prompt | `true` |
 
 Pour passer par un proxy LiteLLM : `LLM_MODEL=openai/<alias du proxy>`, `LLM_API_BASE=http://<proxy>:4000`, `LLM_API_KEY=<clé virtuelle>`.
 
@@ -133,6 +162,7 @@ pytest
 | `src/spec_agent/workflows.py` | Workflows et tâches Hatchet |
 | `src/spec_agent/pipeline.py` | Étapes métier, indépendantes de Hatchet |
 | `src/spec_agent/agent.py` | Agent Strands, prompts, outils |
+| `src/spec_agent/repopack.py` | Pack Repomix et choix du mode de contexte |
 | `src/spec_agent/repo.py` | Téléchargement, extraction sûre, exploration du dépôt |
 | `src/spec_agent/citations.py` | Vérification des citations et des blocs Mermaid |
 | `src/spec_agent/template.py` | Découpage du template |
@@ -141,9 +171,9 @@ pytest
 ## Limites du prototype
 
 - Pas d'interface de relecture : la boucle humaine passe par la CLI.
-- Pas d'analyse syntaxique (tree-sitter) : les fichiers sont lus comme du texte.
-- Un agent par section, sans passe de synthèse par module. Les très gros dépôts donneront des sections moins complètes.
+- Un agent par section, sans passe de synthèse par module. Les modes « carte compressée » et « outils seuls » des gros dépôts n'ont été testés qu'avec le faux modèle.
 - Pas de rendu Mermaid pour valider la syntaxe des diagrammes.
 - Hatchet Lite et RustFS conviennent au développement, pas à la production.
+- Le cache de prompt dure environ 5 minutes : une régénération tardive réécrit le cache.
 
 Tout remettre à zéro : `docker compose --profile mock down -v`.

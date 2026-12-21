@@ -25,6 +25,8 @@ class Settings:
     work_dir: Path
     language: str
     worker_slots: int
+    repo_pack_max_tokens: int
+    prompt_cache: bool
 
 
 def load_settings() -> Settings:
@@ -32,7 +34,7 @@ def load_settings() -> Settings:
         llm_model=_env("LLM_MODEL", "anthropic/claude-sonnet-5-5"),
         llm_api_key=_env("LLM_API_KEY"),
         llm_api_base=_env("LLM_API_BASE"),
-        llm_max_tokens=int(_env("LLM_MAX_TOKENS", "8000")),
+        llm_max_tokens=int(_env("LLM_MAX_TOKENS", "16000")),
         github_token=_env("GITHUB_TOKEN"),
         s3_endpoint=_env("S3_ENDPOINT_URL"),
         s3_bucket=_env("S3_BUCKET", "spec-agent"),
@@ -40,6 +42,8 @@ def load_settings() -> Settings:
         work_dir=Path(_env("WORK_DIR", "/work")),
         language=_env("SPEC_LANGUAGE", "français"),
         worker_slots=int(_env("WORKER_SLOTS", "4")),
+        repo_pack_max_tokens=int(_env("REPO_PACK_MAX_TOKENS", "120000")),
+        prompt_cache=_env("PROMPT_CACHE", "true").lower() not in ("0", "false", "no"),
     )
 
 

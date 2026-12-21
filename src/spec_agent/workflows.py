@@ -78,22 +78,32 @@ def plan(input: GenerateSpecInput, ctx: Context) -> dict:
     return {
         "section_ids": [s["id"] for s in data["sections"]],
         "file_count": data["overview"]["file_count"],
+        "context_mode": data["context"]["mode"],
+        "context_tokens": data["context"]["tokens"],
+        "shared_context": bool(data["context"]["key"]) and settings.prompt_cache,
     }
 
 
 @generate_spec.task(parents=[plan], execution_timeout=timedelta(hours=2))
 async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
-    section_ids = ctx.task_output(plan)["section_ids"]
-    results = await write_section.aio_run_many(
-        [
-            write_section.create_bulk_run_item(
-                input=SectionInput(run_id=input.run_id, section_id=section_id),
-                additional_metadata={"run_id": input.run_id, "section_id": section_id},
-            )
-            for section_id in section_ids
-        ]
-    )
-    return {"sections": len(results)}
+    plan_output = ctx.task_output(plan)
+    section_ids = plan_output["section_ids"]
+
+    def item(section_id: str):
+        return write_section.create_bulk_run_item(
+            input=SectionInput(run_id=input.run_id, section_id=section_id),
+            additional_metadata={"run_id": input.run_id, "section_id": section_id},
+        )
+
+    done = 0
+    if plan_output["shared_context"] and len(section_ids) > 1:
+        # Toutes les sections partagent le même préfixe de prompt (consignes + pack du dépôt).
+        # La première tourne seule pour écrire le cache, les autres le relisent en parallèle.
+        await write_section.aio_run_many([item(section_ids[0])])
+        section_ids = section_ids[1:]
+        done = 1
+    results = await write_section.aio_run_many([item(section_id) for section_id in section_ids])
+    return {"sections": done + len(results)}
 
 
 @generate_spec.task(parents=[write_sections], execution_timeout=timedelta(minutes=5), retries=1)

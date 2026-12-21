@@ -16,10 +16,12 @@ x-app-env: &app-env
   LLM_MODEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_API_BASE: ${LLM_API_BASE:-}
-  LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8000}
+  LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-16000}
   GITHUB_TOKEN: ${GITHUB_TOKEN:-}
   SPEC_LANGUAGE: ${SPEC_LANGUAGE:-français}
   WORKER_SLOTS: ${WORKER_SLOTS:-4}
+  REPO_PACK_MAX_TOKENS: ${REPO_PACK_MAX_TOKENS:-120000}
+  PROMPT_CACHE: ${PROMPT_CACHE:-true}
   # LiteLLM : table des prix embarquée, pas de téléchargement au démarrage
   LITELLM_LOCAL_MODEL_COST_MAP: "True"
 
