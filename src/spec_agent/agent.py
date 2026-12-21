@@ -34,6 +34,8 @@ sur une ligne dédiée : `> ⚠️ **Incertain** : <ce qui manque ou ce qui est 
 (identifiants de nœuds sans espaces ni accents, libellés entre guillemets doubles).
 - Sois précis et concret : noms de modules, de classes, de fonctions, de variables \
 d'environnement, formats de données.
+- Vise une section dense de 150 lignes au plus : va à l'essentiel, sans recopier de longs \
+extraits de code.
 """
 
 USER_PROMPT = """Dépôt : {repo} (commit {commit})

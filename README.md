@@ -49,8 +49,8 @@ docker compose run --rm cli generate --repo owner/name
 docker compose run --rm cli generate --repo owner/name --ref v2.1.0 \
   --template /app/templates/mon-template.md --language anglais
 
-# Partir d'un zip déjà déposé sur S3 (mode cible)
-docker compose run --rm cli generate --zip-key depots/mon-repo.zip
+# Partir d'un zip déjà déposé sur S3 (mode cible) ; --repo ne sert alors que de libellé
+docker compose run --rm cli generate --zip-key depots/mon-repo.zip --repo owner/name
 
 # Boucle humaine : régénérer une section avec un retour de relecture
 docker compose run --rm cli regenerate --run-id <run_id> --section architecture \
@@ -114,7 +114,7 @@ Tout l'état d'un run est sur S3 sous `runs/<run_id>/` : `repo.zip`, `template.m
 | `LLM_MODEL` | Identifiant LiteLLM du modèle | `anthropic/claude-sonnet-5-5` |
 | `LLM_API_KEY` | Clé du fournisseur ou du proxy LiteLLM | (vide) |
 | `LLM_API_BASE` | URL d'un proxy LiteLLM ou d'un endpoint compatible OpenAI | (vide) |
-| `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `8000` |
+| `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `16000` |
 | `GITHUB_TOKEN` | Token pour les repos privés | (vide) |
 | `SPEC_LANGUAGE` | Langue de rédaction | `français` |
 | `WORKER_SLOTS` | Sections rédigées en parallèle | `4` |
@@ -145,5 +145,6 @@ pytest
 - Un agent par section, sans passe de synthèse par module. Les très gros dépôts donneront des sections moins complètes.
 - Pas de rendu Mermaid pour valider la syntaxe des diagrammes.
 - Hatchet Lite et RustFS conviennent au développement, pas à la production.
+- Pas de cache de prompt : chaque section relit le dépôt de son côté. Ordre de grandeur mesuré sur `pallets/itsdangerous` (50 fichiers, 7 sections, Claude Sonnet 5.5 via OpenRouter) : 1 min 50, environ 400 000 tokens en entrée et 43 000 en sortie.
 
 Tout remettre à zéro : `docker compose --profile mock down -v`.
