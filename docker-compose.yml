@@ -14,6 +14,7 @@ x-app-env: &app-env
   AWS_REGION: us-east-1
   # Modèle via LiteLLM
   LLM_MODEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
+  LLM_MODEL_INDEX: ${LLM_MODEL_INDEX:-}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_API_BASE: ${LLM_API_BASE:-}
   LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-16000}
@@ -22,6 +23,7 @@ x-app-env: &app-env
   WORKER_SLOTS: ${WORKER_SLOTS:-4}
   REPO_PACK_MAX_TOKENS: ${REPO_PACK_MAX_TOKENS:-120000}
   PROMPT_CACHE: ${PROMPT_CACHE:-true}
+  INDEX_ENABLED: ${INDEX_ENABLED:-true}
   # LiteLLM : table des prix embarquée, pas de téléchargement au démarrage
   LITELLM_LOCAL_MODEL_COST_MAP: "True"
 

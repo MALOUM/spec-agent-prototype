@@ -36,8 +36,22 @@ def _print_report(report: dict, spec_path: Path) -> None:
     )
     context = report.get("context") or {}
     if context:
-        labels = {"full": "pack complet du dépôt", "map": "carte compressée du dépôt", "tools": "outils seuls"}
+        labels = {
+            "full": "pack complet du dépôt",
+            "map": "carte compressée du dépôt",
+            "tools": "outils seuls",
+            "index": "index du dépôt (fiches)",
+        }
         print(f"Contexte : {labels.get(context.get('mode'), context.get('mode'))} ({context.get('tokens', 0)} tokens)")
+    index = report.get("index")
+    if index:
+        state = "réutilisé" if index.get("reused") else "construit pendant ce run"
+        print(
+            f"Index : {index['files']} fichiers ({len(index['files_without_fiche'])} sans fiche), {state}, "
+            f"modèle {index['model']}, "
+            f"{index['input_tokens'] + index['overview_input_tokens']} tokens en entrée, "
+            f"{index['output_tokens'] + index['overview_output_tokens']} en sortie"
+        )
     for meta in report["sections"]:
         print(f"  - {meta['section_id']} (v{meta['version']}) : {meta['title']}")
 

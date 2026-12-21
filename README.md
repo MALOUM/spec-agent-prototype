@@ -102,8 +102,9 @@ Repomix emballe le dépôt en un seul fichier. Selon sa taille en tokens, compar
 | Mode | Quand | Ce que reçoit chaque agent |
 |---|---|---|
 | Pack complet | le dépôt entier tient dans le budget | tous les fichiers, lignes numérotées ; les outils servent rarement |
-| Carte compressée | seul le pack compressé tient, au besoin réduit au code (sans documentation ni données) | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
-| Outils seuls | rien ne tient, ou `REPO_PACK_MAX_TOKENS=0` | l'arborescence ; tout passe par les outils |
+| Index (fiches) | le pack complet ne tient pas (défaut) | la vue d'ensemble, le catalogue des fichiers et les fiches utiles à sa section ; voir ci-dessous |
+| Carte compressée | `INDEX_ENABLED=false` et le pack compressé tient, au besoin réduit au code | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
+| Outils seuls | `INDEX_ENABLED=false` et rien ne tient, ou `REPO_PACK_MAX_TOKENS=0` | l'arborescence ; tout passe par les outils |
 
 Ce contexte est placé dans le prompt système, identique pour toutes les sections d'un run : il est facturé une fois en écriture de cache, puis relu à tarif réduit. Le cache est activé pour les modèles Claude (en direct ou derrière OpenRouter ou un proxy LiteLLM) et laissé au choix de Strands pour les autres.
 
@@ -120,6 +121,27 @@ Mesures sur `pallets/itsdangerous` (49 fichiers, 7 sections, Claude Sonnet 5.5 v
 Sur un dépôt plus gros, `pallets/flask` (230 fichiers, 383 509 tokens en pack complet), le mode carte compressée du code (84 855 tokens) a donné : 7 sections en 2 min 10, 121 appels d'outils, 287 citations toutes valides, 7 079 627 tokens en entrée dont 6 798 803 lus depuis le cache et 280 716 écrits, 52 215 en sortie. La carte est relue à chaque appel d'outil : sans cache, ce mode coûterait très cher.
 
 Repomix est lancé avec le fichier de configuration du projet (`repomix.config.json`), jamais avec celui du dépôt analysé, et son contrôle de sécurité écarte les fichiers qui semblent contenir des secrets.
+
+### Gros dépôts : indexer une fois, puis rédiger
+
+Quand le dépôt ne tient pas en pack complet, il est lu **une seule fois** au lieu d'être réexploré par chaque section.
+
+1. **`index`** (étape du workflow) découpe les fichiers en petits lots et lance une tâche Hatchet `index-batch` par lot, en parallèle. Chaque tâche est un appel simple au modèle `LLM_MODEL_INDEX`, sans boucle d'agent : il lit les fichiers numérotés et écrit une **fiche** par fichier (rôle, symboles avec leurs lignes, dépendances, notes). Un fichier sans fiche valide est repris seul.
+2. Un catalogue (une ligne par fichier, avec « utilisé par ») et une vue d'ensemble sont construits à partir des fiches.
+3. À la rédaction, un petit appel choisit les fiches utiles à la section (20 au plus). Le rédacteur reçoit la vue d'ensemble et le catalogue (préfixe commun, mis en cache) et les fiches choisies. Il garde ses outils, dont `read_files` qui lit plusieurs passages en un appel, pour vérifier avant de citer.
+
+L'index est stocké sous `index/<dépôt>/<empreinte du zip>/` et ne dépend pas du template : un autre template, une régénération ou un nouveau run sur le même contenu le réutilisent. Une indexation interrompue reprend là où elle s'est arrêtée.
+
+Mesures sur `pallets/flask` (Claude Sonnet 5.5 pour la rédaction, Claude Haiku 5.5 pour l'index, via OpenRouter) :
+
+| | Carte compressée | Index (fiches) |
+|---|---|---|
+| Appels d'outils, sur les 5 mêmes sections | 76 | 18 |
+| Tokens en entrée de ces 5 sections | 4 665 000 | 1 052 000 |
+| Citations de ces 5 sections (invalides) | 179 (0) | 316 (0) |
+| Indexation, payée une fois | sans objet | 223 fiches, 71 appels, 540 000 tokens en entrée et 323 000 en sortie sur Haiku |
+
+Le run de comparaison en mode index a été interrompu après 5 sections sur 7 (crédits du compte de test épuisés) : il n'y a donc pas de mesure complète du coût total dans ce mode. Le « utilisé par » est déduit des dépendances déclarées dans les fiches, pas d'un vrai graphe d'appels.
 
 ### Citations et incertitudes
 
@@ -147,6 +169,8 @@ Repomix est lancé avec le fichier de configuration du projet (`repomix.config.j
 | `WORKER_SLOTS` | Sections rédigées en parallèle | `4` |
 | `REPO_PACK_MAX_TOKENS` | Budget du pack Repomix (0 pour le désactiver) | `120000` |
 | `PROMPT_CACHE` | Cache de prompt | `true` |
+| `LLM_MODEL_INDEX` | Modèle de l'indexation (vide : `LLM_MODEL`) | (vide) |
+| `INDEX_ENABLED` | Indexer les dépôts trop gros pour le pack complet | `true` |
 
 Pour passer par un proxy LiteLLM : `LLM_MODEL=openai/<alias du proxy>`, `LLM_API_BASE=http://<proxy>:4000`, `LLM_API_KEY=<clé virtuelle>`.
 
@@ -162,6 +186,7 @@ pytest
 | `src/spec_agent/workflows.py` | Workflows et tâches Hatchet |
 | `src/spec_agent/pipeline.py` | Étapes métier, indépendantes de Hatchet |
 | `src/spec_agent/agent.py` | Agent Strands, prompts, outils |
+| `src/spec_agent/index.py` | Fiches par fichier, catalogue, vue d'ensemble, sélection par section |
 | `src/spec_agent/repopack.py` | Pack Repomix et choix du mode de contexte |
 | `src/spec_agent/repo.py` | Téléchargement, extraction sûre, exploration du dépôt |
 | `src/spec_agent/citations.py` | Vérification des citations et des blocs Mermaid |
@@ -171,7 +196,7 @@ pytest
 ## Limites du prototype
 
 - Pas d'interface de relecture : la boucle humaine passe par la CLI.
-- Un agent par section, sans passe de synthèse par module. Les modes « carte compressée » et « outils seuls » des gros dépôts n'ont été testés qu'avec le faux modèle.
+- Le mode index n'a pas de fiches par module ni de graphe de dépendances tree-sitter : les flux qui traversent plusieurs modules reposent sur la vue d'ensemble et sur les lectures de l'agent. Pas de réindexation incrémentale par fichier modifié : un nouveau commit réindexe tout.
 - Pas de rendu Mermaid pour valider la syntaxe des diagrammes.
 - Hatchet Lite et RustFS conviennent au développement, pas à la production.
 - Le cache de prompt dure environ 5 minutes : une régénération tardive réécrit le cache.

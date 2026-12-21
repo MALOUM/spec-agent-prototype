@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import agent as agent_mod
+from . import index as index_mod
 from . import repopack
 from .citations import check_section
 from .config import Settings
@@ -54,6 +57,11 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
     else:
         context.pop("path")
         context["key"] = ""
+    if context["mode"] != "full" and settings.index_enabled:
+        # Dépôt trop gros pour le pack complet : on l'indexe une fois, les sections
+        # s'appuient ensuite sur les fiches au lieu de réexplorer chacune le dépôt.
+        prefix_index = index_mod.index_prefix(source["repo"], settings.work_dir / run_id / "repo.zip")
+        context = {"mode": "index", "tokens": 0, "key": "", "index_prefix": prefix_index}
     data = {
         "run_id": run_id,
         "context": context,
@@ -84,6 +92,23 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         if not pack_path.exists():
             storage.download_file(context["key"], pack_path)
         repo_pack = pack_path.read_text(encoding="utf-8", errors="replace")
+
+    selection_usage: dict = {}
+    selected: list[str] = []
+    if context["mode"] == "index":
+        ipfx = context["index_prefix"]
+        catalog = storage.get_json(f"{ipfx}/catalog.json")
+        selected, selection_usage = index_mod.select_paths(
+            settings, catalog, section["title"], section["instructions"]
+        )
+        fiches = [storage.get_json(index_mod.fiche_key(ipfx, path)) for path in selected]
+        repo_pack = json.dumps(
+            {
+                "overview": storage.get_text(f"{ipfx}/overview.md"),
+                "catalog": index_mod.render_catalog(catalog),
+                "fiches": "\n\n".join(index_mod.render_fiche(f) for f in fiches),
+            }
+        )
 
     md_key = f"{prefix}/sections/{section_id}.md"
     meta_key = f"{prefix}/sections/{section_id}.json"
@@ -121,6 +146,8 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         "usage": draft.usage,
         "tool_calls": draft.tool_calls,
         "continuations": draft.continuations,
+        "selected_fiches": len(selected),
+        "selection_usage": selection_usage,
         "checks": check_section(draft.markdown, explorer),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -203,6 +230,13 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
             "output_tokens": sum(int(m["usage"].get("outputTokens", 0)) for m in metas),
         },
     }
+    context = plan_data.get("context") or {}
+    if context.get("mode") == "index" and storage.exists(f"{context['index_prefix']}/manifest.json"):
+        report["index"] = storage.get_json(f"{context['index_prefix']}/manifest.json")
+        report["index"]["reused"] = report["index"].get("built_by_run") != run_id
+    report["totals"]["selection_input_tokens"] = sum(
+        int(m.get("selection_usage", {}).get("inputTokens", 0)) for m in metas
+    )
     storage.put_json(f"{prefix}/report.json", report)
     return report
 
@@ -214,3 +248,60 @@ def fetch_outputs(storage: Storage, run_id: str, out_dir: Path) -> Path:
     (target / "spec.md").write_text(storage.get_text(f"{prefix}/spec.md"), encoding="utf-8")
     (target / "report.json").write_text(storage.get_text(f"{prefix}/report.json"), encoding="utf-8")
     return target / "spec.md"
+
+
+def index_plan(settings: Settings, storage: Storage, run_id: str) -> dict:
+    """Dit s'il faut indexer, et renvoie les lots de fichiers restant à traiter."""
+    plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
+    context = plan_data["context"]
+    if context["mode"] != "index":
+        return {"needed": False, "todo": [], "index_prefix": ""}
+    ipfx = context["index_prefix"]
+    if storage.exists(f"{ipfx}/manifest.json"):
+        return {"needed": False, "todo": [], "index_prefix": ipfx}
+    explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
+    files = index_mod.candidate_files(explorer)
+    storage.put_json(f"{ipfx}/candidates.json", [path for path, _ in files])
+    # Reprise après un échec : les fichiers qui ont déjà leur fiche ne sont pas refaits.
+    done = set(storage.list_keys(f"{ipfx}/files/"))
+    remaining = [(p, size) for p, size in files if index_mod.fiche_key(ipfx, p) not in done]
+    return {"needed": True, "todo": index_mod.make_batches(remaining), "index_prefix": ipfx}
+
+
+def index_batch(settings: Settings, storage: Storage, run_id: str, index_prefix: str, paths: list[str]) -> dict:
+    plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
+    explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
+    fiches, usage = index_mod.index_batch(settings, explorer, paths)
+    for fiche in fiches:
+        storage.put_json(index_mod.fiche_key(index_prefix, fiche["path"]), fiche)
+    # La consommation est stockée par lot : elle reste exacte même si l'index est repris plus tard.
+    digest = hashlib.sha256("\n".join(paths).encode()).hexdigest()[:16]
+    storage.put_json(f"{index_prefix}/usage/{digest}.json", usage)
+    return {"files": len(fiches), "missing": len(paths) - len(fiches)}
+
+
+def index_finalize(settings: Settings, storage: Storage, run_id: str, index_prefix: str) -> dict:
+    plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
+    candidates = storage.get_json(f"{index_prefix}/candidates.json")
+    done = set(storage.list_keys(f"{index_prefix}/files/"))
+    indexed = [p for p in candidates if index_mod.fiche_key(index_prefix, p) in done]
+    catalog = [index_mod.catalog_entry(storage.get_json(index_mod.fiche_key(index_prefix, p))) for p in indexed]
+    index_mod.add_used_by(catalog)
+    storage.put_json(f"{index_prefix}/catalog.json", catalog)
+    overview, overview_usage = index_mod.build_overview(settings, plan_data["source"]["repo"], catalog)
+    storage.put_text(f"{index_prefix}/overview.md", overview)
+    usages = [storage.get_json(key) for key in storage.list_keys(f"{index_prefix}/usage/")]
+    manifest = {
+        "index_prefix": index_prefix,
+        "built_by_run": run_id,
+        "files": len(indexed),
+        "files_without_fiche": [p for p in candidates if p not in set(indexed)],
+        "model": settings.llm_model_index,
+        "calls": len(usages),
+        "input_tokens": sum(u["inputTokens"] for u in usages),
+        "output_tokens": sum(u["outputTokens"] for u in usages),
+        "overview_input_tokens": overview_usage["inputTokens"],
+        "overview_output_tokens": overview_usage["outputTokens"],
+    }
+    storage.put_json(f"{index_prefix}/manifest.json", manifest)  # écrit en dernier : marque l'index complet
+    return manifest

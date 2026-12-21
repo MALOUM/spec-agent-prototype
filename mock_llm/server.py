@@ -26,6 +26,26 @@ def decide(messages: list[dict]) -> dict:
     tool_results = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     user_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "user")
 
+    system_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
+    # Appels simples de l'indexation (sans outils) : réponses JSON minimales mais valides.
+    if "construire un index technique" in system_text:
+        paths = re.findall(r'<fichier path="([^"]+)">', user_text)
+        fiches = [
+            {
+                "path": path,
+                "role": f"Fiche simulée de {path}.",
+                "symbols": [{"name": "symbole_simule", "kind": "function", "lines": "L1", "summary": "Simulé."}],
+                "depends_on": [],
+                "notes": [],
+            }
+            for path in paths
+        ]
+        return {"text": json.dumps({"fiches": fiches})}
+    if "vue d'ensemble technique d'un dépôt" in system_text:
+        return {"text": "Vue d'ensemble simulée du dépôt."}
+    if '{"paths"' in system_text:
+        return {"text": json.dumps({"paths": re.findall(r"^- (\S+) \(\d+ lignes\)", user_text, re.MULTILINE)[:3]})}
+
     if not tool_results:
         return {"tool": "list_dir", "args": {"path": ".", "depth": 1}}
 

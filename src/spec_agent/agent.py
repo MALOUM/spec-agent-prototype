@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -74,6 +75,23 @@ find_files et list_dir. Arborescence de premier niveau :
 ```
 """
 
+# Mode index : la vue d'ensemble et le catalogue sont communs à toutes les sections (préfixe
+# mis en cache) ; les fiches détaillées, propres à la section, vont dans le message.
+CONTEXT_INDEX = """Le dépôt a été indexé au préalable. Tu disposes de sa vue d'ensemble et du \
+catalogue de ses fichiers ci-dessous ; les fiches détaillées utiles à ta section sont dans le \
+message. Les références de lignes des fiches ([fichier:L10-L42]) ont été relevées sur le code \
+numéroté : tu peux les citer telles quelles pour situer un symbole. Pour toute affirmation \
+précise sur un comportement, lis d'abord le passage avec read_files, en regroupant toutes tes \
+lectures dans un minimum d'appels.
+
+<vue_d_ensemble>
+{overview}
+</vue_d_ensemble>
+
+<catalogue>
+{catalog}
+</catalogue>"""
+
 CONTEXT_TOOLS = """Arborescence du dépôt :
 ```
 {tree}
@@ -142,6 +160,24 @@ def build_tools(explorer: RepoExplorer) -> list:
         return _safe(lambda: explorer.read_file(path, start_line, end_line or None))
 
     @tool
+    def read_files(requests: list[dict]) -> str:
+        """Lit plusieurs passages en un seul appel. À préférer à plusieurs read_file successifs.
+
+        Args:
+            requests: Liste d'objets {"path": "chemin", "start_line": 1, "end_line": 80}.
+                start_line et end_line sont optionnels. 12 passages au plus par appel.
+        """
+        parts = []
+        for request in list(requests)[:12]:
+            if not isinstance(request, dict) or not request.get("path"):
+                parts.append("Erreur : chaque requête doit avoir un champ path.")
+                continue
+            start = int(request.get("start_line") or 1)
+            end = int(request.get("end_line") or 0) or None
+            parts.append(_safe(lambda: explorer.read_file(str(request["path"]), start, end)))
+        return "\n\n".join(parts) or "Aucune requête."
+
+    @tool
     def find_files(glob: str) -> str:
         """Cherche des fichiers par motif glob, par exemple "*.py" ou "src/*/models/*.ts".
 
@@ -160,7 +196,7 @@ def build_tools(explorer: RepoExplorer) -> list:
         """
         return _safe(lambda: explorer.search_code(pattern, glob))
 
-    return [list_dir, read_file, find_files, search_code]
+    return [list_dir, read_file, read_files, find_files, search_code]
 
 
 def _safe(call) -> str:
@@ -180,7 +216,10 @@ def build_system_prompt(
     repo_pack: str,
     code_only: bool = False,
 ) -> list[dict]:
-    if context_mode == "full" and repo_pack:
+    if context_mode == "index" and repo_pack:
+        index_data = json.loads(repo_pack)
+        body = CONTEXT_INDEX.format(overview=index_data["overview"], catalog=index_data["catalog"])
+    elif context_mode == "full" and repo_pack:
         body = CONTEXT_FULL.format(pack=repo_pack)
     elif context_mode == "map" and repo_pack:
         note = MAP_CODE_ONLY_NOTE.format(tree=overview.get("tree", "")) if code_only else ""
@@ -250,6 +289,10 @@ def write_section(
         )
         if previous_markdown:
             extra += f"\nVersion précédente :\n<version_precedente>\n{previous_markdown}\n</version_precedente>\n"
+
+    if context_mode == "index" and repo_pack:
+        fiches = json.loads(repo_pack)["fiches"]
+        extra = f"\nFiches détaillées des fichiers retenus pour cette section :\n<fiches>\n{fiches}\n</fiches>\n" + extra
 
     prompt = USER_PROMPT.format(
         outline="\n".join(f"- {t}" for t in outline),

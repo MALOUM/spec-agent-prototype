@@ -19,6 +19,10 @@ from .storage import Storage
 
 hatchet = Hatchet()
 
+# Les tâches enfants sont mises en file toutes ensemble et attendent un slot libre : le délai
+# d'attente par défaut de Hatchet (5 minutes) fait échouer le run sur un gros dépôt.
+QUEUE_TIMEOUT = timedelta(hours=2)
+
 
 class GenerateSpecInput(BaseModel):
     run_id: str
@@ -35,6 +39,12 @@ class SectionInput(BaseModel):
     feedback: str = ""
 
 
+class IndexBatchInput(BaseModel):
+    run_id: str
+    index_prefix: str
+    paths: list[str]
+
+
 def _deps():
     settings = load_settings()
     return settings, Storage(settings)
@@ -43,6 +53,7 @@ def _deps():
 @hatchet.task(
     name="write-section",
     input_validator=SectionInput,
+    schedule_timeout=QUEUE_TIMEOUT,
     execution_timeout=timedelta(minutes=30),
     retries=2,
     backoff_factor=2.0,
@@ -53,6 +64,19 @@ def write_section(input: SectionInput, ctx: Context) -> dict:
     meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
     ctx.log(f"Section {input.section_id} : {meta['checks']['citations']} citations, {meta['tool_calls']} appels d'outils")
     return meta
+
+
+@hatchet.task(
+    name="index-batch",
+    input_validator=IndexBatchInput,
+    schedule_timeout=QUEUE_TIMEOUT,
+    execution_timeout=timedelta(minutes=10),
+    retries=2,
+    backoff_factor=2.0,
+)
+def index_batch(input: IndexBatchInput, ctx: Context) -> dict:
+    settings, storage = _deps()
+    return pipeline.index_batch(settings, storage, input.run_id, input.index_prefix, input.paths)
 
 
 generate_spec = hatchet.workflow(name="generate-spec", input_validator=GenerateSpecInput)
@@ -80,11 +104,33 @@ def plan(input: GenerateSpecInput, ctx: Context) -> dict:
         "file_count": data["overview"]["file_count"],
         "context_mode": data["context"]["mode"],
         "context_tokens": data["context"]["tokens"],
-        "shared_context": bool(data["context"]["key"]) and settings.prompt_cache,
+        "shared_context": bool(data["context"]["key"] or data["context"]["mode"] == "index")
+        and settings.prompt_cache,
     }
 
 
-@generate_spec.task(parents=[plan], execution_timeout=timedelta(hours=2))
+@generate_spec.task(parents=[plan], execution_timeout=timedelta(hours=1), retries=1)
+async def index(input: GenerateSpecInput, ctx: Context) -> dict:
+    """Indexe le dépôt (une tâche par lot de fichiers) si ce contenu ne l'est pas déjà."""
+    settings, storage = _deps()
+    todo = pipeline.index_plan(settings, storage, input.run_id)
+    if not todo["needed"]:
+        return {"indexed": False, "reused": bool(todo["index_prefix"])}
+    await index_batch.aio_run_many(
+        [
+            index_batch.create_bulk_run_item(
+                input=IndexBatchInput(run_id=input.run_id, index_prefix=todo["index_prefix"], paths=batch),
+                additional_metadata={"run_id": input.run_id},
+            )
+            for batch in todo["todo"]
+        ]
+    )
+    manifest = pipeline.index_finalize(settings, storage, input.run_id, todo["index_prefix"])
+    ctx.log(f"Index : {manifest['files']} fichiers, {len(manifest['files_without_fiche'])} sans fiche")
+    return {"indexed": True, "reused": False, "files": manifest["files"]}
+
+
+@generate_spec.task(parents=[plan, index], execution_timeout=timedelta(hours=2))
 async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
     plan_output = ctx.task_output(plan)
     section_ids = plan_output["section_ids"]
@@ -127,4 +173,4 @@ def reassemble(input: SectionInput, ctx: Context) -> dict:
     return pipeline.assemble(settings, storage, input.run_id)
 
 
-WORKFLOWS = [generate_spec, write_section, regenerate_section]
+WORKFLOWS = [generate_spec, write_section, index_batch, regenerate_section]
