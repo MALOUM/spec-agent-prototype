@@ -102,7 +102,7 @@ Repomix emballe le dépôt en un seul fichier. Selon sa taille en tokens, compar
 | Mode | Quand | Ce que reçoit chaque agent |
 |---|---|---|
 | Pack complet | le dépôt entier tient dans le budget | tous les fichiers, lignes numérotées ; les outils servent rarement |
-| Carte compressée | seul le pack compressé tient | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
+| Carte compressée | seul le pack compressé tient, au besoin réduit au code (sans documentation ni données) | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
 | Outils seuls | rien ne tient, ou `REPO_PACK_MAX_TOKENS=0` | l'arborescence ; tout passe par les outils |
 
 Ce contexte est placé dans le prompt système, identique pour toutes les sections d'un run : il est facturé une fois en écriture de cache, puis relu à tarif réduit. Le cache est activé pour les modèles Claude (en direct ou derrière OpenRouter ou un proxy LiteLLM) et laissé au choix de Strands pour les autres.
@@ -116,6 +116,8 @@ Mesures sur `pallets/itsdangerous` (49 fichiers, 7 sections, Claude Sonnet 5.5 v
 | Appels d'outils | 90 | 0 |
 | Durée | 1 min 50 | 2 min 10 |
 | Citations (invalides) | 341 (0) | 391 (0) |
+
+Sur un dépôt plus gros, `pallets/flask` (230 fichiers, 383 509 tokens en pack complet), le mode carte compressée du code (84 855 tokens) a donné : 7 sections en 2 min 10, 141 appels d'outils, 287 citations toutes valides, 7 079 627 tokens en entrée dont 6 798 803 lus depuis le cache et 280 716 écrits, 52 215 en sortie. La carte est relue à chaque appel d'outil : sans cache, ce mode coûterait très cher.
 
 Repomix est lancé avec le fichier de configuration du projet (`repomix.config.json`), jamais avec celui du dépôt analysé, et son contrôle de sécurité écarte les fichiers qui semblent contenir des secrets.
 

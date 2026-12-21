@@ -61,9 +61,18 @@ des classes et fonctions, sans le corps du code ni les numéros de ligne). Sers-
 où chercher, puis lis les fichiers utiles avec read_file avant de les citer : les numéros de \
 ligne des citations viennent toujours de read_file.
 
+{note}
 <carte_du_depot>
 {pack}
 </carte_du_depot>"""
+
+MAP_CODE_ONLY_NOTE = """La carte ne couvre que le code : la documentation (.md, .rst, .txt) et les fichiers \
+de données ou de configuration JSON n'y figurent pas. Ils existent peut-être : cherche-les avec \
+find_files et list_dir. Arborescence de premier niveau :
+```
+{tree}
+```
+"""
 
 CONTEXT_TOOLS = """Arborescence du dépôt :
 ```
@@ -162,12 +171,20 @@ def _safe(call) -> str:
 
 
 def build_system_prompt(
-    *, language: str, repo: str, commit_sha: str, overview: dict, context_mode: str, repo_pack: str
+    *,
+    language: str,
+    repo: str,
+    commit_sha: str,
+    overview: dict,
+    context_mode: str,
+    repo_pack: str,
+    code_only: bool = False,
 ) -> list[dict]:
     if context_mode == "full" and repo_pack:
         body = CONTEXT_FULL.format(pack=repo_pack)
     elif context_mode == "map" and repo_pack:
-        body = CONTEXT_MAP.format(pack=repo_pack)
+        note = MAP_CODE_ONLY_NOTE.format(tree=overview.get("tree", "")) if code_only else ""
+        body = CONTEXT_MAP.format(pack=repo_pack, note=note)
     else:
         body = CONTEXT_TOOLS.format(tree=overview.get("tree", ""))
     context = REPO_CONTEXT.format(
@@ -223,6 +240,7 @@ def write_section(
     previous_markdown: str = "",
     context_mode: str = "tools",
     repo_pack: str = "",
+    code_only: bool = False,
 ) -> SectionDraft:
     extra = ""
     if feedback:
@@ -249,6 +267,7 @@ def write_section(
             overview=overview,
             context_mode=context_mode,
             repo_pack=repo_pack,
+            code_only=code_only,
         ),
         callback_handler=None,
     )

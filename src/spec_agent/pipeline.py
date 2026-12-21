@@ -104,6 +104,7 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         previous_markdown=previous_md,
         context_mode=context["mode"],
         repo_pack=repo_pack,
+        code_only=bool(context.get("code_only")),
     )
     if not draft.markdown:
         raise RuntimeError(f"Le modèle a renvoyé une section vide pour « {section['title']} »")

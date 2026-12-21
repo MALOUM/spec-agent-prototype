@@ -9,9 +9,15 @@ from spec_agent.agent import build_system_prompt, run_with_continuation
 OVERVIEW = {"file_count": 2, "top_extensions": [(".py", 2)], "tree": "src/\n  app.py"}
 
 
-def system(mode, pack=""):
+def system(mode, pack="", code_only=False):
     blocks = build_system_prompt(
-        language="français", repo="o/r", commit_sha="abc", overview=OVERVIEW, context_mode=mode, repo_pack=pack
+        language="français",
+        repo="o/r",
+        commit_sha="abc",
+        overview=OVERVIEW,
+        context_mode=mode,
+        repo_pack=pack,
+        code_only=code_only,
     )
     return blocks[0]["text"], blocks[1]["text"]
 
@@ -21,6 +27,8 @@ def test_system_prompt_modes():
     assert "<depot>\nPACK" in full
     _, compact = system("map", "PACK")
     assert "<carte_du_depot>" in compact and "read_file" in compact
+    _, code_map = system("map", "PACK", code_only=True)
+    assert "ne couvre que le code" in code_map and "src/\n  app.py" in code_map
     _, tools = system("tools")
     assert "src/\n  app.py" in tools and "<depot>" not in tools
 
