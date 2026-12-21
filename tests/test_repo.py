@@ -73,3 +73,10 @@ def test_normalize_repo():
     assert normalize_repo("pallets/click") == "pallets/click"
     with pytest.raises(RepoError):
         normalize_repo("not a repo")
+
+
+def test_citation_variants(explorer):
+    markdown = "A [README.md:1-3] B [src/app.py:L1-L2, L4] C [src/app.py:2, 9] D [note: 12] E [x:1]"
+    checks = check_section(markdown, explorer)
+    assert checks["citations"] == 6  # « [note: 12] » n'est pas une citation
+    assert checks["invalid_citations"] == ["src/app.py:L9 (le fichier a 4 lignes)", "x:L1 (fichier introuvable)"]

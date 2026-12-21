@@ -1,0 +1,9 @@
+{
+  "output": {
+    "style": "markdown",
+    "fileSummary": false,
+    "directoryStructure": true,
+    "truncateBase64": true
+  },
+  "security": { "enableSecurityCheck": true }
+}

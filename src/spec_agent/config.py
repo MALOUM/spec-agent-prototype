@@ -25,6 +25,8 @@ class Settings:
     work_dir: Path
     language: str
     worker_slots: int
+    repo_pack_max_tokens: int
+    prompt_cache: bool
 
 
 def load_settings() -> Settings:
@@ -40,6 +42,8 @@ def load_settings() -> Settings:
         work_dir=Path(_env("WORK_DIR", "/work")),
         language=_env("SPEC_LANGUAGE", "français"),
         worker_slots=int(_env("WORKER_SLOTS", "4")),
+        repo_pack_max_tokens=int(_env("REPO_PACK_MAX_TOKENS", "120000")),
+        prompt_cache=_env("PROMPT_CACHE", "true").lower() not in ("0", "false", "no"),
     )
 
 

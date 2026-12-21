@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import agent as agent_mod
+from . import repopack
 from .citations import check_section
 from .config import Settings
 from .repo import RepoExplorer, download_github_zip, extract_zip
@@ -46,8 +47,16 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
     parsed = parse_template(storage.get_text(template_key))
     if not parsed.sections:
         raise ValueError("Le template ne contient aucune section (titre de niveau 2 « ## »).")
+    context = repopack.build_context(explorer.root, settings.work_dir / run_id, settings.repo_pack_max_tokens)
+    if context["path"]:
+        storage.upload_file(f"{prefix}/repo-pack.md", Path(context.pop("path")))
+        context["key"] = f"{prefix}/repo-pack.md"
+    else:
+        context.pop("path")
+        context["key"] = ""
     data = {
         "run_id": run_id,
+        "context": context,
         "language": language or settings.language,
         "preamble": parsed.preamble,
         "sections": [s.to_dict() for s in parsed.sections],
@@ -68,6 +77,14 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     source = plan_data["source"]
     explorer = local_repo(settings, storage, run_id, source["zip_key"])
 
+    context = plan_data.get("context") or {"mode": "tools", "key": ""}
+    repo_pack = ""
+    if context.get("key"):
+        pack_path = settings.work_dir / run_id / "repo-pack.md"
+        if not pack_path.exists():
+            storage.download_file(context["key"], pack_path)
+        repo_pack = pack_path.read_text(encoding="utf-8", errors="replace")
+
     md_key = f"{prefix}/sections/{section_id}.md"
     meta_key = f"{prefix}/sections/{section_id}.json"
     previous_meta = storage.get_json(meta_key) if storage.exists(meta_key) else {}
@@ -85,6 +102,8 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         language=plan_data["language"],
         feedback=feedback,
         previous_markdown=previous_md,
+        context_mode=context["mode"],
+        repo_pack=repo_pack,
     )
     if not draft.markdown:
         raise RuntimeError(f"Le modèle a renvoyé une section vide pour « {section['title']} »")
@@ -100,6 +119,7 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         "model": settings.llm_model,
         "usage": draft.usage,
         "tool_calls": draft.tool_calls,
+        "continuations": draft.continuations,
         "checks": check_section(draft.markdown, explorer),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -169,6 +189,7 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
         "spec_key": spec_key,
         "repo": repo_label,
         "commit_sha": sha,
+        "context": plan_data.get("context", {}),
         "sections": metas,
         "totals": {
             "citations": sum(m["checks"]["citations"] for m in metas),
@@ -176,6 +197,8 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
             "uncertainties": sum(m["checks"]["uncertainties"] for m in metas),
             "mermaid_blocks": sum(m["checks"]["mermaid_blocks"] for m in metas),
             "input_tokens": sum(int(m["usage"].get("inputTokens", 0)) for m in metas),
+            "cache_read_tokens": sum(int(m["usage"].get("cacheReadInputTokens", 0)) for m in metas),
+            "cache_write_tokens": sum(int(m["usage"].get("cacheWriteInputTokens", 0)) for m in metas),
             "output_tokens": sum(int(m["usage"].get("outputTokens", 0)) for m in metas),
         },
     }

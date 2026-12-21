@@ -20,6 +20,8 @@ x-app-env: &app-env
   GITHUB_TOKEN: ${GITHUB_TOKEN:-}
   SPEC_LANGUAGE: ${SPEC_LANGUAGE:-français}
   WORKER_SLOTS: ${WORKER_SLOTS:-4}
+  REPO_PACK_MAX_TOKENS: ${REPO_PACK_MAX_TOKENS:-120000}
+  PROMPT_CACHE: ${PROMPT_CACHE:-true}
   # LiteLLM : table des prix embarquée, pas de téléchargement au démarrage
   LITELLM_LOCAL_MODEL_COST_MAP: "True"
 

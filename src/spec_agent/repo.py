@@ -95,7 +95,7 @@ def extract_zip(zip_path: Path, dest: Path) -> Path:
     L'extraction est idempotente : un marqueur évite de refaire le travail quand
     plusieurs tâches du même worker demandent le même repo.
     """
-    marker = dest / ".spec-agent-ready"
+    marker = dest.parent / f".{dest.name}.ready"  # hors du dépôt, invisible pour l'agent
     with _extract_lock:
         if marker.exists():
             return dest

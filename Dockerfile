@@ -1,3 +1,7 @@
+# Repomix (outil Node) : pack du dépôt donné en contexte aux agents.
+FROM node:22-slim AS node
+RUN npm install --global repomix@1.19.0
+
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -8,6 +12,11 @@ COPY src ./src
 RUN pip install .
 
 COPY templates ./templates
+COPY repomix.config.json ./
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/repomix/bin/repomix.cjs /usr/local/bin/repomix && repomix --version
 
 # L'agent lit le repo analysé en lecture seule et n'exécute jamais son code :
 # pas besoin de root.

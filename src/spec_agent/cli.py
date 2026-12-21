@@ -30,7 +30,14 @@ def _print_report(report: dict, spec_path: Path) -> None:
         f"(invalides : {totals['invalid_citations']})  |  incertitudes : {totals['uncertainties']}  "
         f"|  diagrammes Mermaid : {totals['mermaid_blocks']}"
     )
-    print(f"Tokens : {totals['input_tokens']} en entrée, {totals['output_tokens']} en sortie")
+    print(
+        f"Tokens : {totals['input_tokens']} en entrée (dont {totals.get('cache_read_tokens', 0)} lus "
+        f"depuis le cache, {totals.get('cache_write_tokens', 0)} écrits), {totals['output_tokens']} en sortie"
+    )
+    context = report.get("context") or {}
+    if context:
+        labels = {"full": "pack complet du dépôt", "map": "carte compressée du dépôt", "tools": "outils seuls"}
+        print(f"Contexte : {labels.get(context.get('mode'), context.get('mode'))} ({context.get('tokens', 0)} tokens)")
     for meta in report["sections"]:
         print(f"  - {meta['section_id']} (v{meta['version']}) : {meta['title']}")
 

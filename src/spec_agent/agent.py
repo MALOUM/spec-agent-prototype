@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from strands import Agent, tool
 from strands.models.litellm import LiteLLMModel
+from strands.models.model import CacheConfig
+from strands.types.exceptions import MaxTokensReachedException
 
 from .config import Settings
 from .repo import RepoExplorer
@@ -27,7 +29,8 @@ Règles de rédaction
 - Sous-titres à partir du niveau 3 (###).
 - Chaque affirmation technique porte une citation de la forme [chemin/fichier.ext:L10-L42] \
 (chemin relatif à la racine du dépôt, numéros de lignes tels qu'affichés par read_file). \
-Ne cite que des lignes que tu as réellement lues.
+Ne cite que des lignes que tu as réellement lues. Respecte ce format à la lettre, préfixe L \
+compris, une seule plage par paire de crochets.
 - Quand une information est absente, ambiguë ou déduite sans preuve directe, signale-le \
 sur une ligne dédiée : `> ⚠️ **Incertain** : <ce qui manque ou ce qui est supposé>`.
 - Les diagrammes sont en Mermaid, dans un bloc ```mermaid, avec une syntaxe valide \
@@ -38,14 +41,36 @@ d'environnement, formats de données.
 extraits de code.
 """
 
-USER_PROMPT = """Dépôt : {repo} (commit {commit})
+# Bloc commun à toutes les sections d'un run : placé dans le prompt système, il forme avec
+# les consignes un préfixe identique d'une section à l'autre, donc lisible depuis le cache.
+REPO_CONTEXT = """Dépôt analysé : {repo} (commit {commit})
+{file_count} fichiers, extensions principales : {extensions}
 
-Vue d'ensemble du dépôt ({file_count} fichiers, extensions principales : {extensions}) :
+{body}"""
+
+CONTEXT_FULL = """Le contenu complet du dépôt est fourni ci-dessous, chaque ligne préfixée par son \
+numéro. Appuie-toi dessus en priorité et cite ces numéros de ligne. N'utilise les outils que \
+pour un fichier absent de ce pack (binaire, ignoré) ou pour vérifier un doute.
+
+<depot>
+{pack}
+</depot>"""
+
+CONTEXT_MAP = """Une carte compressée du dépôt est fournie ci-dessous (arborescence, signatures \
+des classes et fonctions, sans le corps du code ni les numéros de ligne). Sers-t'en pour savoir \
+où chercher, puis lis les fichiers utiles avec read_file avant de les citer : les numéros de \
+ligne des citations viennent toujours de read_file.
+
+<carte_du_depot>
+{pack}
+</carte_du_depot>"""
+
+CONTEXT_TOOLS = """Arborescence du dépôt :
 ```
 {tree}
-```
+```"""
 
-Plan complet de la spécification (pour éviter les redites entre sections) :
+USER_PROMPT = """Plan complet de la spécification (pour éviter les redites entre sections) :
 {outline}
 
 Section à rédiger : « {title} »
@@ -53,12 +78,19 @@ Consignes du template pour cette section :
 {instructions}
 {extra}"""
 
+CONTINUE_PROMPT = (
+    "Ta réponse a été coupée par la limite de longueur. Reprends exactement au caractère où "
+    "tu t'es arrêté, sans rien répéter et sans phrase de transition, puis termine la section."
+)
+MAX_CONTINUATIONS = 2
+
 
 @dataclass
 class SectionDraft:
     markdown: str
     usage: dict
     tool_calls: int
+    continuations: int = 0
 
 
 def build_model(settings: Settings) -> LiteLLMModel:
@@ -67,11 +99,15 @@ def build_model(settings: Settings) -> LiteLLMModel:
         client_args["api_key"] = settings.llm_api_key
     if settings.llm_api_base:
         client_args["api_base"] = settings.llm_api_base
-    return LiteLLMModel(
-        client_args=client_args,
-        model_id=settings.llm_model,
-        params={"max_tokens": settings.llm_max_tokens},
-    )
+    config: dict = {"model_id": settings.llm_model, "params": {"max_tokens": settings.llm_max_tokens}}
+    if settings.prompt_cache:
+        # Strands pose les points de cache (outils, prompt système, conversation) quand le
+        # modèle les accepte, et ne fait rien sinon.
+        # Derrière une passerelle (OpenRouter, proxy LiteLLM), "auto" ne reconnaît pas le
+        # modèle : pour Claude on demande explicitement les points de cache au format Anthropic.
+        strategy = "anthropic" if "claude" in settings.llm_model.lower() else "auto"
+        config["cache_config"] = CacheConfig(strategy=strategy)
+    return LiteLLMModel(client_args=client_args, **config)
 
 
 def build_tools(explorer: RepoExplorer) -> list:
@@ -125,6 +161,53 @@ def _safe(call) -> str:
         return f"Erreur : {exc}"
 
 
+def build_system_prompt(
+    *, language: str, repo: str, commit_sha: str, overview: dict, context_mode: str, repo_pack: str
+) -> list[dict]:
+    if context_mode == "full" and repo_pack:
+        body = CONTEXT_FULL.format(pack=repo_pack)
+    elif context_mode == "map" and repo_pack:
+        body = CONTEXT_MAP.format(pack=repo_pack)
+    else:
+        body = CONTEXT_TOOLS.format(tree=overview.get("tree", ""))
+    context = REPO_CONTEXT.format(
+        repo=repo,
+        commit=commit_sha[:12] or "inconnu",
+        file_count=overview.get("file_count", "?"),
+        extensions=", ".join(f"{ext} ({n})" for ext, n in overview.get("top_extensions", [])),
+        body=body,
+    )
+    return [{"text": SYSTEM_PROMPT.format(language=language)}, {"text": context}]
+
+
+def _last_assistant_text(agent: Agent) -> str:
+    for message in reversed(agent.messages):
+        if message.get("role") == "assistant":
+            return "".join(block.get("text", "") for block in message.get("content", []))
+    return ""
+
+
+def run_with_continuation(agent: Agent, prompt: str) -> tuple[str, int]:
+    """Lance l'agent ; si la réponse est coupée par la limite de tokens, la fait continuer.
+
+    Évite de relancer toute la section (et de repayer toute l'exploration) pour une coupure.
+    """
+    parts: list[str] = []
+    continuations = 0
+    while True:
+        try:
+            result = agent(prompt)
+            parts.append(str(result))
+            return "".join(parts), continuations
+        except MaxTokensReachedException:
+            partial = _last_assistant_text(agent)
+            if continuations >= MAX_CONTINUATIONS or not partial.strip():
+                raise
+            parts.append(partial)
+            continuations += 1
+            prompt = CONTINUE_PROMPT
+
+
 def write_section(
     settings: Settings,
     explorer: RepoExplorer,
@@ -138,6 +221,8 @@ def write_section(
     language: str,
     feedback: str = "",
     previous_markdown: str = "",
+    context_mode: str = "tools",
+    repo_pack: str = "",
 ) -> SectionDraft:
     extra = ""
     if feedback:
@@ -149,11 +234,6 @@ def write_section(
             extra += f"\nVersion précédente :\n<version_precedente>\n{previous_markdown}\n</version_precedente>\n"
 
     prompt = USER_PROMPT.format(
-        repo=repo,
-        commit=commit_sha[:12] or "inconnu",
-        file_count=overview.get("file_count", "?"),
-        extensions=", ".join(f"{ext} ({n})" for ext, n in overview.get("top_extensions", [])),
-        tree=overview.get("tree", ""),
         outline="\n".join(f"- {t}" for t in outline),
         title=title,
         instructions=instructions or "(aucune consigne : couvre le sujet annoncé par le titre)",
@@ -162,15 +242,23 @@ def write_section(
     agent = Agent(
         model=build_model(settings),
         tools=build_tools(explorer),
-        system_prompt=SYSTEM_PROMPT.format(language=language),
+        system_prompt=build_system_prompt(
+            language=language,
+            repo=repo,
+            commit_sha=commit_sha,
+            overview=overview,
+            context_mode=context_mode,
+            repo_pack=repo_pack,
+        ),
         callback_handler=None,
     )
-    result = agent(prompt)
-    usage = dict(getattr(result.metrics, "accumulated_usage", {}) or {})
-    tool_calls = sum(
-        getattr(m, "call_count", 0) for m in getattr(result.metrics, "tool_metrics", {}).values()
+    text, continuations = run_with_continuation(agent, prompt)
+    metrics = agent.event_loop_metrics
+    usage = dict(getattr(metrics, "accumulated_usage", {}) or {})
+    tool_calls = sum(getattr(m, "call_count", 0) for m in getattr(metrics, "tool_metrics", {}).values())
+    return SectionDraft(
+        markdown=clean_section(text, title), usage=usage, tool_calls=tool_calls, continuations=continuations
     )
-    return SectionDraft(markdown=clean_section(str(result), title), usage=usage, tool_calls=tool_calls)
 
 
 def clean_section(markdown: str, title: str) -> str:

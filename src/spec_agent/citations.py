@@ -6,8 +6,23 @@ import re
 
 from .repo import RepoExplorer
 
-# Format demandé à l'agent : [chemin/fichier.py:L10-L42] ou [chemin/fichier.py:L10]
-CITATION_RE = re.compile(r"\[([^\[\]\s:]+):L(\d+)(?:-L?(\d+))?\]")
+# Format demandé à l'agent : [chemin/fichier.py:L10-L42] ou [chemin/fichier.py:L10].
+# Les variantes courantes des modèles sont acceptées : sans « L » ([f.py:10-42]) et
+# plusieurs plages dans une même citation ([f.py:L3-L6, L42-L46]).
+_RANGE = r"L?\d+(?:\s*[-–]\s*L?\d+)?"
+CITATION_RE = re.compile(rf"\[([^\[\]\s:]+):({_RANGE}(?:\s*,\s*{_RANGE})*)\]")
+_RANGE_RE = re.compile(r"L?(\d+)(?:\s*[-–]\s*L?(\d+))?")
+
+
+def find_citations(markdown: str) -> list[tuple[str, int, int]]:
+    """Renvoie (chemin, première ligne, dernière ligne) pour chaque plage citée."""
+    found = []
+    for path, ranges in CITATION_RE.findall(markdown):
+        for start, end in _RANGE_RE.findall(ranges):
+            found.append((path, int(start), int(end or start)))
+    return found
+
+
 UNCERTAIN_RE = re.compile(r"^>\s*⚠️", re.MULTILINE)
 MERMAID_RE = re.compile(r"```mermaid\s*\n(.*?)```", re.DOTALL)
 MERMAID_TYPES = (
@@ -19,17 +34,18 @@ MERMAID_TYPES = (
 
 
 def check_section(markdown: str, explorer: RepoExplorer) -> dict:
-    citations = CITATION_RE.findall(markdown)
+    citations = find_citations(markdown)
     invalid: list[str] = []
     cache: dict[str, int | None] = {}
-    for path, start, end in citations:
+    for path, first, last in citations:
         if path not in cache:
             cache[path] = explorer.line_count(path)
         total = cache[path]
-        first, last = int(start), int(end or start)
-        label = f"{path}:L{first}" + (f"-L{last}" if end else "")
+        label = f"{path}:L{first}" + (f"-L{last}" if last != first else "")
         if total is None:
             invalid.append(f"{label} (fichier introuvable)")
+        elif total == 0 and first == last == 1:
+            continue  # fichier vide (ex. py.typed) : le citer en L1 est acceptable
         elif first < 1 or last < first or last > total:
             invalid.append(f"{label} (le fichier a {total} lignes)")
 
