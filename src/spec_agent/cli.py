@@ -23,7 +23,8 @@ def _new_run_id() -> str:
 def _print_report(report: dict, spec_path: Path) -> None:
     totals = report["totals"]
     print(f"\nSpec générée : {spec_path}")
-    print(f"Run : {report['run_id']}  |  repo : {report['repo']}@{report['commit_sha'][:12]}")
+    commit = f"@{report['commit_sha'][:12]}" if report["commit_sha"] else ""
+    print(f"Run : {report['run_id']}  |  repo : {report['repo']}{commit}")
     print(
         f"Sections : {len(report['sections'])}  |  citations : {totals['citations']} "
         f"(invalides : {totals['invalid_citations']})  |  incertitudes : {totals['uncertainties']}  "

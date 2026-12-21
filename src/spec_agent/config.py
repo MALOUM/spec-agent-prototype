@@ -32,7 +32,7 @@ def load_settings() -> Settings:
         llm_model=_env("LLM_MODEL", "anthropic/claude-sonnet-5-5"),
         llm_api_key=_env("LLM_API_KEY"),
         llm_api_base=_env("LLM_API_BASE"),
-        llm_max_tokens=int(_env("LLM_MAX_TOKENS", "8000")),
+        llm_max_tokens=int(_env("LLM_MAX_TOKENS", "16000")),
         github_token=_env("GITHUB_TOKEN"),
         s3_endpoint=_env("S3_ENDPOINT_URL"),
         s3_bucket=_env("S3_BUCKET", "spec-agent"),
