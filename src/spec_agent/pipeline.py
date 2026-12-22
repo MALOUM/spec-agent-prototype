@@ -105,7 +105,7 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         repo_pack = json.dumps(
             {
                 "overview": storage.get_text(f"{ipfx}/overview.md"),
-                "catalog": index_mod.render_catalog(catalog),
+                "catalog": index_mod.render_catalog(catalog, settings.index_catalog),
                 "fiches": "\n\n".join(index_mod.render_fiche(f) for f in fiches),
             }
         )

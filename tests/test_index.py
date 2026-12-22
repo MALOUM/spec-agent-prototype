@@ -73,3 +73,14 @@ def test_used_by_and_catalog():
     index.add_used_by(catalog)
     assert catalog[1]["used_by"] == ["src/pkg/a.py"]
     assert "Utilisé par : src/pkg/a.py" in index.render_catalog(catalog)
+    compact = index.render_catalog(catalog, "compact")
+    assert compact.splitlines() == ["- src/pkg/a.py (4 lignes) : A", "- src/pkg/b.py (2 lignes) : B"]
+
+
+def test_no_fiche_selection_when_disabled(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("aucun appel au modèle attendu")
+
+    monkeypatch.setattr(index, "_complete", boom)
+    monkeypatch.setenv("INDEX_MAX_FICHES", "0")
+    assert index.select_paths(load_settings(), [{"path": "a.py"}], "Titre", "") == ([], {})

@@ -29,6 +29,8 @@ class Settings:
     repo_pack_max_tokens: int
     prompt_cache: bool
     index_enabled: bool
+    index_max_fiches: int
+    index_catalog: str
 
 
 def load_settings() -> Settings:
@@ -49,6 +51,8 @@ def load_settings() -> Settings:
         repo_pack_max_tokens=int(_env("REPO_PACK_MAX_TOKENS", "120000")),
         prompt_cache=_env("PROMPT_CACHE", "true").lower() not in ("0", "false", "no"),
         index_enabled=_env("INDEX_ENABLED", "true").lower() not in ("0", "false", "no"),
+        index_max_fiches=int(_env("INDEX_MAX_FICHES", "0")),
+        index_catalog=_env("INDEX_CATALOG", "compact"),
     )
 
 

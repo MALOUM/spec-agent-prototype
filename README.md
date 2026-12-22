@@ -102,7 +102,7 @@ Repomix emballe le dépôt en un seul fichier. Selon sa taille en tokens, compar
 | Mode | Quand | Ce que reçoit chaque agent |
 |---|---|---|
 | Pack complet | le dépôt entier tient dans le budget | tous les fichiers, lignes numérotées ; les outils servent rarement |
-| Index (fiches) | le pack complet ne tient pas (défaut) | la vue d'ensemble, le catalogue des fichiers et les fiches utiles à sa section ; voir ci-dessous |
+| Index (catalogue) | le pack complet ne tient pas (défaut) | la vue d'ensemble et le catalogue des fichiers, qui servent de carte ; le détail passe par les outils. Voir ci-dessous |
 | Carte compressée | `INDEX_ENABLED=false` et le pack compressé tient, au besoin réduit au code | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
 | Outils seuls | `INDEX_ENABLED=false` et rien ne tient, ou `REPO_PACK_MAX_TOKENS=0` | l'arborescence ; tout passe par les outils |
 
@@ -128,20 +128,34 @@ Quand le dépôt ne tient pas en pack complet, il est lu **une seule fois** au l
 
 1. **`index`** (étape du workflow) découpe les fichiers en petits lots et lance une tâche Hatchet `index-batch` par lot, en parallèle. Chaque tâche est un appel simple au modèle `LLM_MODEL_INDEX`, sans boucle d'agent : il lit les fichiers numérotés et écrit une **fiche** par fichier (rôle, symboles avec leurs lignes, dépendances, notes). Un fichier sans fiche valide est repris seul.
 2. Un catalogue (une ligne par fichier, avec « utilisé par ») et une vue d'ensemble sont construits à partir des fiches.
-3. À la rédaction, un petit appel choisit les fiches utiles à la section (20 au plus). Le rédacteur reçoit la vue d'ensemble et le catalogue (préfixe commun, mis en cache) et les fiches choisies. Il garde ses outils, dont `read_files` qui lit plusieurs passages en un appel, pour vérifier avant de citer.
+3. À la rédaction, le rédacteur reçoit la vue d'ensemble et le catalogue (préfixe commun, mis en cache), qui lui servent de **carte**. Il va ensuite lire le code lui-même avec ses outils, dont `read_files` qui lit plusieurs passages en un appel. C'est le réglage par défaut (`INDEX_MAX_FICHES=0`, `INDEX_CATALOG=compact`).
+4. En option (`INDEX_MAX_FICHES=8` par exemple), un petit appel choisit les fiches utiles à la section et les joint au message. La section couvre un peu plus large et coûte un peu moins, mais elle recopie parfois une erreur de fiche sans relire le code.
 
 L'index est stocké sous `index/<dépôt>/<empreinte du zip>/` et ne dépend pas du template : un autre template, une régénération ou un nouveau run sur le même contenu le réutilisent. Une indexation interrompue reprend là où elle s'est arrêtée.
 
-Mesures sur `pallets/flask` (Claude Sonnet 5.5 pour la rédaction, Claude Haiku 5.5 pour l'index, via OpenRouter) :
+Comparaison sur `pallets/flask` (230 fichiers), les 7 sections du template fourni, via OpenRouter, le 22 décembre 2026. Un seul run par variante : les écarts faibles ne sont pas significatifs.
 
-| | Carte compressée | Index (fiches) |
-|---|---|---|
-| Appels d'outils, sur les 5 mêmes sections | 76 | 18 |
-| Tokens en entrée de ces 5 sections | 4 665 000 | 1 052 000 |
-| Citations de ces 5 sections (invalides) | 179 (0) | 316 (0) |
-| Indexation, payée une fois | sans objet | 223 fiches, 71 appels, 540 000 tokens en entrée et 323 000 en sortie sur Haiku |
+| Variante | Coût de rédaction | Appels d'outils | Citations (invalides) | Citations exactes | Exactitude | Couverture | Clarté | Erreurs relevées |
+|---|---|---|---|---|---|---|---|---|
+| Catalogue seul, Sonnet (**défaut**) | 1,29 $ | 63 | 402 (0) | 35 sur 42 | 8,1 | 8,3 | 8,0 | 10 |
+| Outils seuls, Sonnet (pas d'index) | 1,34 $ | 164 | 373 (0) | 25 sur 42 | 8,1 | 7,9 | 8,3 | 12 |
+| Catalogue compact + 8 fiches, Sonnet | 1,16 $ | 27 | 450 (0) | 23 sur 41 | 8,0 | 8,4 | 8,0 | 13 |
+| Catalogue complet + 20 fiches, Sonnet | 1,60 $ | 32 | 574 (0) | 36 sur 42 | 7,6 | 9,1 | 7,7 | 16 |
+| Catalogue complet + 20 fiches, Haiku | 0,10 $ | 17 | 365 (0) | 30 sur 42 | 6,9 | 6,9 | 6,4 | 22 |
+| Outils seuls, Haiku | 0,05 $ | 68 | 338 (0) | 28 sur 42 | 7,4 | 5,7 | 7,3 | 13 |
 
-Le run de comparaison en mode index a été interrompu après 5 sections sur 7 (crédits du compte de test épuisés) : il n'y a donc pas de mesure complète du coût total dans ce mode. Le « utilisé par » est déduit des dépendances déclarées dans les fiches, pas d'un vrai graphe d'appels.
+- **Coût** : calculé à partir des tokens mesurés (Sonnet 5.5 à 2 $ et 10 $ par million, Haiku 5.5 à 0,10 $ et 0,50 $, lecture de cache à 10 %, écriture à 125 %), sélection des fiches comprise. L'indexation s'ajoute une fois par version du dépôt : 223 fiches, 71 appels, 547 000 tokens en entrée et 337 000 en sortie sur Haiku, plus la vue d'ensemble, soit environ 0,32 $.
+- **Citations exactes** : 42 citations tirées au hasard par variante, comparées par Sonnet aux lignes citées. « Exacte » veut dire que l'extrait montre bien ce que la phrase affirme ; les autres pointent au bon endroit avec des lignes décalées ou une affirmation plus large. Deux citations sur 251 ont été jugées fausses.
+- **Exactitude, couverture, clarté** : notes sur 10 données par Sonnet, section par section, sans savoir quelle variante il lit. C'est un juge automatique, pas une relecture humaine.
+
+Ce qu'on en retient :
+
+- Les fiches jointes au prompt augmentent la couverture mais font baisser l'exactitude : les deux variantes Sonnet avec fiches annoncent onze ou neuf signaux blinker quand `signals.py` en déclare dix, probablement parce que le rédacteur s'appuie sur la fiche sans relire le fichier. Le catalogue seul oblige à lire le code et donne le moins d'erreurs relevées.
+- Avec le cache de prompt et `read_files`, les outils seuls coûtent à peu près autant que l'index, sans rien préparer. L'index apporte surtout des citations plus précises et 2,6 fois moins d'appels d'outils.
+- Haiku à la rédaction coûte 13 à 25 fois moins, avec des sections nettement moins complètes.
+- Dans le coût Sonnet, la sortie pèse environ 0,50 $ et les écritures de cache 0,55 $ : c'est là que se trouvent les prochains gains.
+
+Le « utilisé par » du catalogue complet est déduit des dépendances déclarées dans les fiches, pas d'un vrai graphe d'appels. Avec le réglage par défaut, seuls le rôle de chaque fichier et la vue d'ensemble servent : l'indexation pourrait produire des fiches bien plus courtes.
 
 ### Citations et incertitudes
 
@@ -171,6 +185,8 @@ Le run de comparaison en mode index a été interrompu après 5 sections sur 7 (
 | `PROMPT_CACHE` | Cache de prompt | `true` |
 | `LLM_MODEL_INDEX` | Modèle de l'indexation (vide : `LLM_MODEL`) | (vide) |
 | `INDEX_ENABLED` | Indexer les dépôts trop gros pour le pack complet | `true` |
+| `INDEX_MAX_FICHES` | Fiches détaillées jointes à chaque section (0 : catalogue seul) | `0` |
+| `INDEX_CATALOG` | `compact` (chemin et rôle) ou `full` (symboles et « utilisé par ») | `compact` |
 
 Pour passer par un proxy LiteLLM : `LLM_MODEL=openai/<alias du proxy>`, `LLM_API_BASE=http://<proxy>:4000`, `LLM_API_KEY=<clé virtuelle>`.
 

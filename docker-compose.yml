@@ -24,6 +24,8 @@ x-app-env: &app-env
   REPO_PACK_MAX_TOKENS: ${REPO_PACK_MAX_TOKENS:-120000}
   PROMPT_CACHE: ${PROMPT_CACHE:-true}
   INDEX_ENABLED: ${INDEX_ENABLED:-true}
+  INDEX_MAX_FICHES: ${INDEX_MAX_FICHES:-0}
+  INDEX_CATALOG: ${INDEX_CATALOG:-compact}
   # LiteLLM : table des prix embarquée, pas de téléchargement au démarrage
   LITELLM_LOCAL_MODEL_COST_MAP: "True"
 

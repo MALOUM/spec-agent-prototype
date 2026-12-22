@@ -78,9 +78,9 @@ find_files et list_dir. Arborescence de premier niveau :
 # Mode index : la vue d'ensemble et le catalogue sont communs à toutes les sections (préfixe
 # mis en cache) ; les fiches détaillées, propres à la section, vont dans le message.
 CONTEXT_INDEX = """Le dépôt a été indexé au préalable. Tu disposes de sa vue d'ensemble et du \
-catalogue de ses fichiers ci-dessous ; les fiches détaillées utiles à ta section sont dans le \
-message. Les références de lignes des fiches ([fichier:L10-L42]) ont été relevées sur le code \
-numéroté : tu peux les citer telles quelles pour situer un symbole. Pour toute affirmation \
+catalogue de ses fichiers ci-dessous ; si des fiches détaillées sont jointes au message, leurs \
+références de lignes ([fichier:L10-L42]) ont été relevées sur le code numéroté : tu peux les \
+citer telles quelles pour situer un symbole. Pour toute affirmation \
 précise sur un comportement, lis d'abord le passage avec read_files, en regroupant toutes tes \
 lectures dans un minimum d'appels.
 
@@ -292,7 +292,15 @@ def write_section(
 
     if context_mode == "index" and repo_pack:
         fiches = json.loads(repo_pack)["fiches"]
-        extra = f"\nFiches détaillées des fichiers retenus pour cette section :\n<fiches>\n{fiches}\n</fiches>\n" + extra
+        if fiches:
+            extra = (
+                f"\nFiches détaillées des fichiers retenus pour cette section :\n<fiches>\n{fiches}\n</fiches>\n" + extra
+            )
+        else:
+            extra = (
+                "\nAucune fiche détaillée n'est jointe : le catalogue te sert de carte. Repère les fichiers "
+                "utiles, puis lis le code avec read_files avant d'affirmer quoi que ce soit.\n" + extra
+            )
 
     prompt = USER_PROMPT.format(
         outline="\n".join(f"- {t}" for t in outline),

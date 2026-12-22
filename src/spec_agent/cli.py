@@ -40,7 +40,7 @@ def _print_report(report: dict, spec_path: Path) -> None:
             "full": "pack complet du dépôt",
             "map": "carte compressée du dépôt",
             "tools": "outils seuls",
-            "index": "index du dépôt (fiches)",
+            "index": "index du dépôt (catalogue)",
         }
         print(f"Contexte : {labels.get(context.get('mode'), context.get('mode'))} ({context.get('tokens', 0)} tokens)")
     index = report.get("index")

@@ -27,7 +27,6 @@ MAX_FILE_BYTES = 150_000
 # Lots petits : la réponse (une fiche par fichier) doit tenir sans être coupée.
 BATCH_CHARS = 30_000
 BATCH_FILES = 4
-MAX_SELECTED = 20
 
 FICHES_SYSTEM = """Tu analyses des fichiers d'un dépôt pour construire un index technique. \
 Pour chaque fichier fourni (lignes numérotées), produis une fiche factuelle. N'invente rien.
@@ -232,10 +231,14 @@ def add_used_by(catalog: list[dict]) -> None:
         entry["used_by"] = sorted(used.get(entry["path"], []))[:15]
 
 
-def render_catalog(catalog: list[dict]) -> str:
+def render_catalog(catalog: list[dict], style: str = "full") -> str:
+    """`full` : rôle, symboles et « utilisé par ». `compact` : chemin et rôle seulement."""
     lines = []
     for entry in catalog:
         line = f"- {entry['path']} ({entry['lines']} lignes) : {entry['role']}"
+        if style == "compact":
+            lines.append(line)
+            continue
         if entry["symbols"]:
             line += f" Symboles : {', '.join(entry['symbols'])}."
         if entry.get("used_by"):
@@ -263,12 +266,15 @@ def build_overview(settings: Settings, repo: str, catalog: list[dict]) -> tuple[
 
 
 def select_paths(settings: Settings, catalog: list[dict], title: str, instructions: str) -> tuple[list[str], dict]:
-    system = SELECT_SYSTEM.format(max_selected=MAX_SELECTED)
+    if settings.index_max_fiches <= 0:
+        return [], {}
+    limit = settings.index_max_fiches
+    system = SELECT_SYSTEM.format(max_selected=limit)
     user = f"Section : « {title} »\nConsignes : {instructions or '(aucune)'}\n\nCatalogue :\n{render_catalog(catalog)}"
     known = {entry["path"] for entry in catalog}
     text, usage = _complete(settings, settings.llm_model_index, system, user, 1500)
     try:
-        paths = [p for p in parse_json(text).get("paths", []) if p in known][:MAX_SELECTED]
+        paths = [p for p in parse_json(text).get("paths", []) if p in known][:limit]
     except (ValueError, json.JSONDecodeError):
         paths = []
     return paths, usage
