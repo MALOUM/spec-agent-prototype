@@ -18,8 +18,9 @@ def main() -> None:
 
     for name, state in prompts.store(settings).sync_defaults().items():
         print(f"prompt {name} : {state}", flush=True)
-    # +1 : la tâche parente `write_sections` occupe un slot pendant que les sections tournent.
-    worker = hatchet.worker("spec-agent-worker", slots=settings.worker_slots + 1, workflows=WORKFLOWS)
+    # +2 : la tâche parente `write_sections` occupe un slot pendant que les sections tournent,
+    # et un tour de chat ou une régénération doit pouvoir démarrer pendant un run.
+    worker = hatchet.worker("spec-agent-worker", slots=settings.worker_slots + 2, workflows=WORKFLOWS)
     worker.start()
 
 

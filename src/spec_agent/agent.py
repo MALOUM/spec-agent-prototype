@@ -66,7 +66,16 @@ file_symbols donne la liste complète des symboles d'un fichier quand la carte l
 
 <carte_du_depot>
 {catalog}
-</carte_du_depot>"""
+</carte_du_depot>{config}"""
+
+CONTEXT_CONFIG = """
+
+Les fichiers de configuration du projet sont reproduits ci-dessous en entier (ou jusqu'à la ligne \
+indiquée), avec leurs numéros de ligne : cite-les directement, sans les relire avec un outil.
+
+<fichiers_de_configuration>
+{files}
+</fichiers_de_configuration>"""
 
 CONTEXT_TOOLS = """Arborescence du dépôt :
 ```
@@ -97,6 +106,8 @@ class SectionDraft:
 
 
 def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
+    from .llmtrace import TracedLiteLLMModel
+
     client_args: dict = {}
     if settings.llm_api_key:
         client_args["api_key"] = settings.llm_api_key
@@ -124,7 +135,9 @@ def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
             # peut pas deviner que le modèle accepte les points de cache, il faut le lui déclarer.
             # Sans cela aucun point n'est posé et tout le contexte du dépôt est refacturé à chaque appel.
             config["model_info"] = ModelInfo(capabilities=ModelCapabilities(prompt_caching="cache_points"))
-    return LiteLLMModel(client_args=client_args, **config)
+    return TracedLiteLLMModel(
+        trace_name=generation, trace_label=settings.llm_model_label, client_args=client_args, **config
+    )
 
 
 def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None) -> list:
@@ -259,7 +272,12 @@ def build_system_prompt(
 ) -> list[dict]:
     if context_mode == "index" and repo_pack:
         index_data = json.loads(repo_pack)
-        body = CONTEXT_INDEX.format(overview=index_data["overview"], catalog=index_data["catalog"])
+        config = index_data.get("config") or ""
+        body = CONTEXT_INDEX.format(
+            overview=index_data["overview"],
+            catalog=index_data["catalog"],
+            config=CONTEXT_CONFIG.format(files=config) if config else "",
+        )
     elif context_mode == "full" and repo_pack:
         body = CONTEXT_FULL.format(pack=repo_pack)
     elif context_mode == "map" and repo_pack:

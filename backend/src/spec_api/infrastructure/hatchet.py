@@ -72,7 +72,15 @@ class HatchetWorkflowEngine:
         return str(details.run.metadata.id)
 
     async def start_generation(
-        self, *, run_id: str, template_key: str, repo: str, ref: str, source_zip_key: str, language: str
+        self,
+        *,
+        run_id: str,
+        template_key: str,
+        repo: str,
+        ref: str,
+        source_zip_key: str,
+        language: str,
+        user: str,
     ) -> str:
         payload = {
             "run_id": run_id,
@@ -81,15 +89,23 @@ class HatchetWorkflowEngine:
             "ref": ref,
             "source_zip_key": source_zip_key,
             "language": language,
+            "user": user,
         }
         return await self._create(GENERATE_WORKFLOW, payload, {"run_id": run_id})
 
-    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str) -> str:
-        payload = {"run_id": run_id, "section_id": section_id, "feedback": feedback}
+    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str, user: str) -> str:
+        payload = {"run_id": run_id, "section_id": section_id, "feedback": feedback, "user": user}
         return await self._create(REGENERATE_WORKFLOW, payload, {"run_id": run_id, "section_id": section_id})
 
     async def start_chat(
-        self, *, run_id: str, turn_id: str, message: str, author: str, comments: list[dict[str, str]]
+        self,
+        *,
+        run_id: str,
+        turn_id: str,
+        message: str,
+        author: str,
+        comments: list[dict[str, str]],
+        user: str,
     ) -> str:
         payload = {
             "run_id": run_id,
@@ -97,6 +113,7 @@ class HatchetWorkflowEngine:
             "message": message,
             "author": author,
             "comments": comments,
+            "user": user,
         }
         return await self._create(CHAT_WORKFLOW, payload, {"run_id": run_id, "turn_id": turn_id})
 

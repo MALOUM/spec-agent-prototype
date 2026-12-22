@@ -110,8 +110,8 @@ Le worker n'appelle que trois alias, `spec-writer`, `spec-indexer` et `spec-revi
 ### Observabilité
 
 - **Tracing dans le code (worker)** : `src/spec_agent/tracing.py` initialise le SDK Langfuse, qui repose sur OpenTelemetry. Les fonctions portent le décorateur `@observe` : agent de rédaction et agent de correction (`agent`), outils de lecture du dépôt (`tool`), contrôle des citations et cohérence entre sections (`evaluator`), analyse Mermaid (`guardrail`), pack Repomix et carte du dépôt (`span`). Chaque tâche Hatchet ouvre l'observation racine de son étape.
-- **Une trace par run** : toutes les étapes d'un run tombent dans la même trace Langfuse, dont l'identifiant est dérivé du `run_id`, et dans la session du run. Une régénération a sa propre trace dans cette session. L'onglet Rapport d'un run ouvre directement sa trace.
-- **Appels au modèle** : ils sont journalisés par LiteLLM, qui connaît le coût réel, et rattachés à l'observation en cours par l'en-tête W3C `traceparent` joint à chaque appel (la passerelle envoie ses générations à Langfuse en OpenTelemetry, rappel `langfuse_otel`). On lit donc dans l'ordre : étape, agent, outils et générations.
+- **Une trace par run** : toutes les étapes d'un run tombent dans la même trace Langfuse, dont l'identifiant est dérivé du `run_id`, et dans la session du run. Les étapes se rangent sous une racine commune, « spec <run> », émise à la fin du run (ou à son échec) avec la durée complète et le bilan. L'utilisateur de la trace est le compte qui a lancé le run. Une régénération et un tour de chat ont chacun leur propre trace dans cette session. L'onglet Rapport d'un run ouvre directement sa trace.
+- **Appels au modèle** : chaque appel est une génération émise par le worker lui-même (`src/spec_agent/llmtrace.py`), sous l'agent ou le contrôle qui l'a lancé. Elle porte le vrai modèle derrière l'alias, ramené au nom que Langfuse reconnaît (`openrouter/anthropic/claude-sonnet-5.5` devient `claude-sonnet-5-5`) : Langfuse calcule donc le coût avec son détail (entrée, sortie, lecture et écriture de cache). Elle est liée au prompt géré et à sa version, et le long bloc de contexte du dépôt y est abrégé. La passerelle LiteLLM n'envoie plus rien à Langfuse : elle n'y connaît que l'alias, sans prompt ni parent, et chaque appel y figurait deux fois. On lit donc dans l'ordre : racine du run, étape, agent, outils et générations.
 - **Données capturées** : aucune entrée ni sortie n'est relevée automatiquement, car les fonctions reçoivent la configuration et de gros volumes de code. Chaque observation choisit ce qu'elle expose (titre et consignes d'une section, arguments d'un outil, verdicts).
 - **Autres réglages** : `TRACE_STRANDS_SPANS=true` ajoute les spans OpenTelemetry natifs de Strands (ils répètent alors outils et générations). `OTEL_EXPORTER_OTLP_ENDPOINT` double les spans du worker vers un autre collecteur et active le tracing OpenTelemetry de l'API (requêtes HTTP et appels sortants ; les journaux portent alors `trace_id`). Sans clés Langfuse, le tracing du worker est coupé.
 - **API** : journaux JSON avec identifiant de requête (repris par nginx et renvoyé dans `X-Request-ID`), métriques Prometheus sur `/metrics` (accessible dans le réseau Docker seulement), sondes `/healthz` et `/readyz`.
@@ -320,7 +320,7 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `16000` |
 | `GITHUB_TOKEN` | Token pour les repos privés | (vide) |
 | `SPEC_LANGUAGE` | Langue de rédaction | `français` |
-| `WORKER_SLOTS` | Sections rédigées en parallèle | `4` |
+| `WORKER_SLOTS` | Sections rédigées en parallèle (8 : les sections d'un template courant partent toutes ensemble) | `8` |
 | `REPO_PACK_MAX_TOKENS` | Budget du pack Repomix (0 pour le désactiver) | `120000` |
 | `PROMPT_CACHE` | Cache de prompt | `true` |
 | `LLM_MODEL_INDEX` | Modèle qui écrit le rôle de chaque fichier (vide : `LLM_MODEL`) | (vide) |
@@ -328,6 +328,8 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `REVIEW_ENABLED` | Relecture automatique après la rédaction | `true` |
 | `REVIEW_FIX_IMPRECISE` | Faire reprendre aussi les citations seulement imprécises | `false` |
 | `LLM_MODEL_REVIEW` | Modèle qui confronte les citations au code (vide : `LLM_MODEL_INDEX`) | (vide) |
+| `REVIEW_REASONING_CITATIONS` | Effort de raisonnement du contrôle des citations (`none` le coupe, vide laisse le modèle décider) | `none` |
+| `REVIEW_REASONING_COHERENCE` | Effort de raisonnement du contrôle de cohérence | `low` |
 
 Les autres variables (secrets de Langfuse, URL publiques des consoles) sont commentées dans `.env.example`.
 
@@ -363,7 +365,7 @@ cd frontend && npm ci && npm run lint && npm test && npm run build      # fronte
 ## Limites du prototype
 
 - Application : deux rôles seulement (administrateur, membre), tous les membres voient tous les runs ; pas de SSO ni de double authentification ; la limitation des tentatives de connexion est en mémoire (une seule instance d'API).
-- Vérifié avec un vrai modèle (Claude Sonnet 5.5 via OpenRouter) à travers la passerelle : coût lu dans Langfuse, cache de prompt actif avec `PROMPT_CACHE_STRATEGY=anthropic` (sans ce réglage, tout le contexte est refacturé à chaque appel).
+- Vérifié avec un vrai modèle (Claude Sonnet 5.5 et Haiku 5.5 via OpenRouter) à travers la passerelle : cache de prompt actif avec `PROMPT_CACHE_STRATEGY=anthropic` (préfixe commun et conversation de chaque agent), coût détaillé dans Langfuse. Ce coût est calculé par Langfuse avec ses propres tarifs : il peut s'écarter de la facture du fournisseur.
 - Langfuse 4 (ClickHouse 26.3) : au premier démarrage sur des volumes créés par Langfuse 3, les migrations s'appliquent seules et l'historique est repris en tâche de fond. L'ancienne API `GET /api/public/traces` n'existe plus, l'application lit `/api/public/v2/observations`. `LANGFUSE_IMAGE_TAG` permet d'épingler une version précise.
 - Langfuse ajoute ClickHouse et Redis : compter environ 4 Go de mémoire pour la pile complète.
 - La carte relie les fichiers par les noms employés, sans résoudre les imports : deux fonctions de même nom dans deux fichiers se confondent en partie. Les langages sans grammaire déclarée dans `index.py` n'ont pas de symboles, seulement un rôle.

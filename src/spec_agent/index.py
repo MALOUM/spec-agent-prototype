@@ -303,7 +303,13 @@ def link_files(entries: list[dict], idents: dict[str, set[str]]) -> None:
 
 
 def _complete(
-    settings: Settings, model: str, system: str, user: str, max_tokens: int, generation: str = "appel"
+    settings: Settings,
+    model: str,
+    system: str,
+    user: str,
+    max_tokens: int,
+    generation: str = "appel",
+    reasoning: str = "",
 ) -> tuple[str, dict]:
     kwargs: dict = {}
     metadata = runctx.llm_metadata(generation) if settings.llm_trace_metadata else {}
@@ -316,18 +322,33 @@ def _complete(
         kwargs["api_key"] = settings.llm_api_key
     if settings.llm_api_base:
         kwargs["api_base"] = settings.llm_api_base
-    response = litellm.completion(
-        model=model,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        max_tokens=max_tokens,
-        **kwargs,
-    )
-    usage = getattr(response, "usage", None)
-    counts = {
-        "inputTokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-        "outputTokens": int(getattr(usage, "completion_tokens", 0) or 0),
-    }
-    return response.choices[0].message.content or "", counts
+    if reasoning:
+        # Effort de raisonnement demandé au modèle (« none » le coupe). Les contrôles sont des
+        # classifications : sans cette limite, le raisonnement fait l'essentiel de leur sortie.
+        kwargs["reasoning_effort"] = reasoning
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    from . import llmtrace
+
+    with llmtrace.generation(
+        generation, settings.label_of(model), messages, {"max_tokens": max_tokens, "reasoning_effort": reasoning}
+    ) as observed:
+        response = litellm.completion(model=model, messages=messages, max_tokens=max_tokens, **kwargs)
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "prompt_tokens_details", None)
+        counts = {
+            "inputTokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+            "outputTokens": int(getattr(usage, "completion_tokens", 0) or 0),
+        }
+        text = response.choices[0].message.content or ""
+        observed.finish(
+            text,
+            {
+                **counts,
+                "cacheReadInputTokens": int(getattr(details, "cached_tokens", 0) or 0),
+                "cacheWriteInputTokens": int(getattr(details, "cache_creation_tokens", 0) or 0),
+            },
+        )
+    return text, counts
 
 
 def parse_json(text: str) -> dict:

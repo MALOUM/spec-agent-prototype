@@ -118,12 +118,27 @@ class WorkflowState:
 
 class WorkflowEngine(Protocol):
     async def start_generation(
-        self, *, run_id: str, template_key: str, repo: str, ref: str, source_zip_key: str, language: str
+        self,
+        *,
+        run_id: str,
+        template_key: str,
+        repo: str,
+        ref: str,
+        source_zip_key: str,
+        language: str,
+        user: str,
     ) -> str: ...
 
-    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str) -> str: ...
+    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str, user: str) -> str: ...
     async def start_chat(
-        self, *, run_id: str, turn_id: str, message: str, author: str, comments: list[dict[str, str]]
+        self,
+        *,
+        run_id: str,
+        turn_id: str,
+        message: str,
+        author: str,
+        comments: list[dict[str, str]],
+        user: str,
     ) -> str: ...
     async def get_state(self, workflow_run_id: str) -> WorkflowState: ...
     async def cancel(self, workflow_run_id: str) -> None: ...

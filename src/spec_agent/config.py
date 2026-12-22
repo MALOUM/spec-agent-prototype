@@ -45,6 +45,22 @@ class Settings:
     # Redis du fil d'activité en direct (vide : pas de suivi en direct).
     events_redis_url: str = ""
     prompt_cache_ttl_s: float = 60.0
+    # Vrais modèles derrière les alias de l'index et de la relecture (pour les traces).
+    llm_model_index_label: str = ""
+    llm_model_review_label: str = ""
+    # Effort de raisonnement des contrôles : "none" le coupe, vide laisse le modèle décider.
+    review_reasoning_citations: str = "none"
+    review_reasoning_coherence: str = "low"
+
+    def label_of(self, model: str) -> str:
+        """Vrai modèle derrière un alias du proxy, pour les traces."""
+        if model == self.llm_model:
+            return self.llm_model_label or model
+        if model == self.llm_model_review and self.llm_model_review_label:
+            return self.llm_model_review_label
+        if model == self.llm_model_index and self.llm_model_index_label:
+            return self.llm_model_index_label
+        return model
 
 
 def load_settings() -> Settings:
@@ -61,7 +77,7 @@ def load_settings() -> Settings:
         s3_region=_env("AWS_REGION", "us-east-1"),
         work_dir=Path(_env("WORK_DIR", "/work")),
         language=_env("SPEC_LANGUAGE", "français"),
-        worker_slots=int(_env("WORKER_SLOTS", "4")),
+        worker_slots=int(_env("WORKER_SLOTS", "8")),
         repo_pack_max_tokens=int(_env("REPO_PACK_MAX_TOKENS", "120000")),
         prompt_cache=_env("PROMPT_CACHE", "true").lower() not in ("0", "false", "no"),
         index_enabled=_env("INDEX_ENABLED", "true").lower() not in ("0", "false", "no"),
@@ -77,6 +93,10 @@ def load_settings() -> Settings:
         events_redis_url=_env("EVENTS_REDIS_URL"),
         trace_strands_spans=_env("TRACE_STRANDS_SPANS", "false").lower() in ("1", "true", "yes"),
         prompt_cache_ttl_s=float(_env("PROMPT_CACHE_TTL_S", "60")),
+        llm_model_index_label=_env("LLM_MODEL_INDEX_LABEL"),
+        llm_model_review_label=_env("LLM_MODEL_REVIEW_LABEL"),
+        review_reasoning_citations=_env("REVIEW_REASONING_CITATIONS", "none").lower(),
+        review_reasoning_coherence=_env("REVIEW_REASONING_COHERENCE", "low").lower(),
     )
 
 

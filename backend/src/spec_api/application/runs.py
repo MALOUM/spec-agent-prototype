@@ -242,6 +242,7 @@ class RunUseCases:
             ref=ref,
             source_zip_key=zip_key,
             language=language,
+            user=actor.email,
         )
         await self._runs.add(run)
         await self._uow.commit()
@@ -502,7 +503,12 @@ class RunUseCases:
             raise ConflictError("L'agent répond déjà à un message sur ce run.")
         turn_id = self._tokens.new_id()
         workflow_run_id = await self._engine.start_chat(
-            run_id=run.id, turn_id=turn_id, message=message, author=actor.display_name, comments=notes
+            run_id=run.id,
+            turn_id=turn_id,
+            message=message,
+            author=actor.display_name,
+            comments=notes,
+            user=actor.email,
         )
         pending = {
             "turn_id": turn_id,
@@ -542,7 +548,7 @@ class RunUseCases:
             raise NotFoundError("Section inconnue pour ce run.")
 
         workflow_run_id = await self._engine.start_regeneration(
-            run_id=run.id, section_id=section_id, feedback=feedback
+            run_id=run.id, section_id=section_id, feedback=feedback, user=actor.email
         )
         regeneration = Regeneration(
             id=self._tokens.new_id(),

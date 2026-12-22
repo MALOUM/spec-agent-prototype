@@ -32,12 +32,15 @@ class GenerateSpecInput(BaseModel):
     ref: str = ""
     source_zip_key: str = ""
     language: str = ""
+    # Compte qui a lancé le run : devient l'utilisateur des traces Langfuse.
+    user: str = ""
 
 
 class SectionInput(BaseModel):
     run_id: str
     section_id: str
     feedback: str = ""
+    user: str = ""
 
 
 def _section_summary(meta: dict) -> dict:
@@ -65,7 +68,7 @@ def _deps():
 def write_section(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
     ctx.log(f"Rédaction de la section {input.section_id} (tentative {ctx.attempt_number})")
-    with tracing.task(input.run_id, "rédaction", section_id=input.section_id):
+    with tracing.task(input.run_id, "rédaction", user=input.user, section_id=input.section_id):
         meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
         tracing.annotate(output=_section_summary(meta))
     ctx.log(f"Section {input.section_id} : {meta['checks']['citations']} citations, {meta['tool_calls']} appels d'outils")
@@ -81,7 +84,7 @@ def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
     storage.ensure_bucket()
     source = {"repo": input.repo, "ref": input.ref, "zip": bool(input.source_zip_key)}
     try:
-        with tracing.task(input.run_id, "ingest", input=source, metadata={"repo": input.repo}):
+        with tracing.task(input.run_id, "ingest", user=input.user, input=source, metadata={"repo": input.repo}):
             meta = pipeline.ingest(settings, storage, input.run_id, input.repo, input.ref, input.source_zip_key)
             tracing.annotate(output={"zip_key": meta["zip_key"], "commit_sha": meta.get("commit_sha", "")})
     except (RepoError, FileNotFoundError) as exc:
@@ -94,7 +97,7 @@ def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
 @generate_spec.task(parents=[ingest], execution_timeout=timedelta(minutes=10), retries=1)
 def plan(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "plan", input={"template": input.template_key, "language": input.language}):
+    with tracing.task(input.run_id, "plan", user=input.user, input={"template": input.template_key, "language": input.language}):
         data = pipeline.plan(settings, storage, input.run_id, input.template_key, input.language)
         result = {
             "section_ids": [s["id"] for s in data["sections"]],
@@ -112,7 +115,7 @@ def plan(input: GenerateSpecInput, ctx: Context) -> dict:
 def index(input: GenerateSpecInput, ctx: Context) -> dict:
     """Construit la carte du dépôt (tree-sitter, puis un rôle par fichier) si elle n'existe pas déjà."""
     settings, storage = _deps()
-    with tracing.task(input.run_id, "index"):
+    with tracing.task(input.run_id, "index", user=input.user):
         result = pipeline.build_index(settings, storage, input.run_id)
         tracing.annotate(output={k: v for k, v in result.items() if isinstance(v, (bool, int, str))})
     if result["indexed"]:
@@ -130,7 +133,7 @@ async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
 
     def item(section_id: str):
         return write_section.create_bulk_run_item(
-            input=SectionInput(run_id=input.run_id, section_id=section_id),
+            input=SectionInput(run_id=input.run_id, section_id=section_id, user=input.user),
             additional_metadata={"run_id": input.run_id, "section_id": section_id},
         )
 
@@ -151,7 +154,7 @@ def review(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
     if not settings.review_enabled:
         return {"reviewed": 0}
-    with tracing.task(input.run_id, "relecture"):
+    with tracing.task(input.run_id, "relecture", user=input.user):
         result = pipeline.review_run(settings, storage, input.run_id)
         tracing.annotate(output=result)
     ctx.log(f"Relecture : {result}")
@@ -161,10 +164,18 @@ def review(input: GenerateSpecInput, ctx: Context) -> dict:
 @generate_spec.task(parents=[review], execution_timeout=timedelta(minutes=5), retries=1)
 def assemble(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "assemblage"):
+    with tracing.task(input.run_id, "assemblage", user=input.user):
         result = pipeline.assemble(settings, storage, input.run_id)
         tracing.annotate(output=result.get("totals", {}))
+    tracing.run_root(input.run_id, user=input.user, output=result.get("totals", {}))
     return result
+
+
+@generate_spec.on_failure_task(execution_timeout=timedelta(minutes=1))
+def close_failed_trace(input: GenerateSpecInput, ctx: Context) -> dict:
+    """Un run en échec garde une trace lisible : ses étapes restent rangées sous une racine."""
+    tracing.run_root(input.run_id, user=input.user, failed=True)
+    return {"traced": True}
 
 
 regenerate_section = hatchet.workflow(name="regenerate-section", input_validator=SectionInput)
@@ -182,7 +193,7 @@ def _regeneration(input: SectionInput, ctx: Context) -> dict:
 @regenerate_section.task(execution_timeout=timedelta(minutes=30), retries=1)
 def rewrite(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "régénération", input={"feedback": input.feedback}, **_regeneration(input, ctx)):
+    with tracing.task(input.run_id, "régénération", user=input.user, input={"feedback": input.feedback}, **_regeneration(input, ctx)):
         meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
         tracing.annotate(output=_section_summary(meta))
         return meta
@@ -191,7 +202,7 @@ def rewrite(input: SectionInput, ctx: Context) -> dict:
 @regenerate_section.task(parents=[rewrite], execution_timeout=timedelta(minutes=5), retries=1)
 def reassemble(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "assemblage", **_regeneration(input, ctx)):
+    with tracing.task(input.run_id, "assemblage", user=input.user, **_regeneration(input, ctx)):
         return pipeline.assemble(settings, storage, input.run_id)
 
 
@@ -201,15 +212,14 @@ class ChatInput(BaseModel):
     message: str = ""
     author: str = ""
     comments: list[dict[str, str]] = []
+    user: str = ""
 
 
 @hatchet.task(name="chat-turn", input_validator=ChatInput, execution_timeout=timedelta(minutes=45))
 def chat_turn(input: ChatInput, ctx: Context) -> dict:
     """Un tour du chat d'affinage : l'agent orchestrateur répond et modifie la spec au besoin."""
     settings, storage = _deps()
-    with tracing.task(
-        input.run_id,
-        "chat",
+    with tracing.task(input.run_id, "chat", user=input.user,
         trace_key=f"{input.run_id}:chat:{input.turn_id}",
         trace_name=f"chat {input.run_id}",
         input={"message": input.message, "comments": input.comments},
