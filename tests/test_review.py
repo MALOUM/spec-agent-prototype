@@ -128,3 +128,18 @@ def test_line_ranges_are_fixed_only_when_safe(explorer):
     # présente deux fois n'est pas touchée.
     assert fixed == "A fait X [src/a.py:L8-L9].\nB fait Y [src/a.py:L10].\nRépété [src/a.py:L3].\nRépété [src/a.py:L3].\n"
     assert count == 1 and verdicts[0]["fixed"] is True
+
+
+def test_citations_sans_verdict_sont_redemandees_une_fois(explorer, monkeypatch):
+    calls = []
+
+    def fake_complete(settings, model, system, user, max_tokens, generation="", reasoning=""):
+        calls.append(user)
+        # Premier appel : le second item est oublié. Second appel : il ne reste que lui (id 0).
+        return json.dumps({"items": [{"id": 0, "verdict": "oui"}]}), {"inputTokens": 5, "outputTokens": 1}
+
+    monkeypatch.setattr(review, "_complete", fake_complete)
+    verdicts, usage = review.verify_citations(load_settings(), explorer, SECTION)
+    assert [v["verdict"] for v in verdicts] == ["oui", "oui"]
+    assert len(calls) == 2 and "### Item 1" not in calls[1]
+    assert usage == {"inputTokens": 10, "outputTokens": 2}

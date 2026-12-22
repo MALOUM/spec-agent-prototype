@@ -340,6 +340,7 @@ def _complete(
             "outputTokens": int(getattr(usage, "completion_tokens", 0) or 0),
         }
         text = response.choices[0].message.content or ""
+        billed = getattr(usage, "cost", None)
         observed.finish(
             text,
             {
@@ -347,6 +348,7 @@ def _complete(
                 "cacheReadInputTokens": int(getattr(details, "cached_tokens", 0) or 0),
                 "cacheWriteInputTokens": int(getattr(details, "cache_creation_tokens", 0) or 0),
             },
+            float(billed) if isinstance(billed, (int, float)) else None,
         )
     return text, counts
 

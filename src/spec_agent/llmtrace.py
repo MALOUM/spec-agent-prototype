@@ -16,11 +16,13 @@ génération autour de l'appel, sous l'observation en cours (agent, contrôle, i
 from __future__ import annotations
 
 import contextvars
+import functools
 import re
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import litellm
 from langfuse import get_client
 from strands.models.litellm import LiteLLMModel
 
@@ -61,6 +63,44 @@ def usage_details(usage: dict) -> dict[str, int]:
     return details
 
 
+@functools.lru_cache(maxsize=64)
+def _prices(label: str) -> dict:
+    """Tarifs par jeton connus de LiteLLM pour ce modèle (vide s'il ne le connaît pas)."""
+    litellm.suppress_debug_info = True  # pas de bannière « Provider List » pour un modèle inconnu
+    for name in (label, model_name(label)):
+        try:
+            info = litellm.get_model_info(name)
+        except Exception:  # noqa: BLE001 - modèle inconnu de la table de prix
+            continue
+        if info.get("input_cost_per_token") or info.get("output_cost_per_token"):
+            return dict(info)
+    return {}
+
+
+def cost_details(label: str, details: dict[str, int], billed: float | None = None) -> dict[str, float]:
+    """Coût de l'appel, envoyé avec la génération : il ne dépend pas des tarifs connus de Langfuse.
+
+    Le détail (entrée, sortie, lecture et écriture de cache) vient des tarifs de LiteLLM. Le total
+    est le montant facturé quand le fournisseur le renvoie (OpenRouter), sinon la somme du détail.
+    Sans l'un ni l'autre, rien n'est envoyé et Langfuse applique ses propres tarifs s'il en a.
+    """
+    prices = _prices(label)
+    cost: dict[str, float] = {}
+    if prices:
+        input_price = float(prices.get("input_cost_per_token") or 0)
+        rates = {
+            "input": input_price,
+            "output": float(prices.get("output_cost_per_token") or 0),
+            "cache_read_input_tokens": float(prices.get("cache_read_input_token_cost") or input_price),
+            "cache_creation_input_tokens": float(prices.get("cache_creation_input_token_cost") or input_price),
+        }
+        cost = {key: details[key] * rate for key, rate in rates.items() if details.get(key)}
+        cost["total"] = sum(cost.values())
+    if billed is not None:
+        cost["total"] = float(billed)
+    return cost
+
+
 def _shorten(text: str) -> str:
     if len(text) <= MAX_BLOCK_CHARS:
         return text
@@ -84,15 +124,23 @@ def trace_input(messages: list[dict]) -> list[dict]:
 
 
 class Generation:
-    def __init__(self, span: Any) -> None:
+    def __init__(self, span: Any, label: str = "") -> None:
         self._span = span
+        self._label = label
 
-    def finish(self, output: Any, usage: dict, **metadata: Any) -> None:
+    def finish(self, output: Any, usage: dict, billed: float | None = None, **metadata: Any) -> None:
+        """`billed` : montant facturé pour l'appel, quand le fournisseur le renvoie."""
         if self._span is None:
             return
         if isinstance(output, str):
             output = output[:MAX_OUTPUT_CHARS]
-        self._span.update(output=output, usage_details=usage_details(usage), metadata=metadata or None)
+        details = usage_details(usage)
+        self._span.update(
+            output=output,
+            usage_details=details,
+            cost_details=cost_details(self._label, details, billed) or None,
+            metadata=metadata or None,
+        )
 
 
 @contextmanager
@@ -128,7 +176,7 @@ def generation(
         span._otel_span.set_attribute("langfuse.observation.prompt.name", prompt[0])  # noqa: SLF001
         span._otel_span.set_attribute("langfuse.observation.prompt.version", prompt[1])  # noqa: SLF001
     try:
-        yield Generation(span)
+        yield Generation(span, label)
     except BaseException as exc:
         span.update(level="ERROR", status_message=str(exc)[:500])
         raise
@@ -146,6 +194,14 @@ class TracedLiteLLMModel(LiteLLMModel):
         # Le modèle est construit dans l'observation de l'agent : c'est elle le parent des appels.
         self._trace_parent = tracing.current_ids()
         self._trace_prompt = _prompt.get()
+        self._billed: float | None = None
+
+    def format_chunk(self, event: dict[str, Any], **kwargs: Any) -> Any:
+        if event.get("chunk_type") == "metadata":
+            # OpenRouter joint le montant facturé à la consommation : on le garde pour la trace.
+            cost = getattr(event.get("data"), "cost", None)
+            self._billed = float(cost) if isinstance(cost, (int, float)) else None
+        return super().format_chunk(event, **kwargs)
 
     async def stream(self, messages: Any, tool_specs: Any = None, system_prompt: Any = None, **kwargs: Any) -> AsyncGenerator[Any, None]:
         if not tracing.enabled():
@@ -163,6 +219,7 @@ class TracedLiteLLMModel(LiteLLMModel):
             self._trace_name, self._trace_label or self.get_config()["model_id"], request.get("messages", []), self.get_config().get("params"),
             parent=self._trace_parent, prompt=self._trace_prompt,
         ) as observed:
+            self._billed = None
             async for event in super().stream(messages, tool_specs, system_prompt, **kwargs):
                 if "contentBlockDelta" in event:
                     delta = event["contentBlockDelta"].get("delta", {})
@@ -182,4 +239,4 @@ class TracedLiteLLMModel(LiteLLMModel):
             output: Any = "".join(text)
             if tools:
                 output = {"text": output, "tool_calls": tools}
-            observed.finish(output, usage, stop_reason=stop, tools=len(tool_specs or []))
+            observed.finish(output, usage, self._billed, stop_reason=stop, tools=len(tool_specs or []))

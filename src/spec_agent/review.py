@@ -100,7 +100,7 @@ def suggested_range(value, claim: dict, total: int) -> tuple[int, int] | None:
     return first, last
 
 
-def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], dict]:
+def _verify_batch(settings: Settings, batch: list[dict], retry: bool = True) -> tuple[list[dict], dict]:
     parts = [
         f"### Item {i}\nPhrase : {c['line']}\nCitation : [{c['label']}]\nExtrait :\n```\n{c['excerpt']}\n```"
         for i, c in enumerate(batch)
@@ -111,7 +111,7 @@ def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], di
         settings.llm_model_review,
         system,
         "\n\n".join(parts),
-        4000,
+        6000,
         "contrôle des citations",
         reasoning=settings.review_reasoning_citations,
     )
@@ -141,6 +141,15 @@ def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], di
                 "better": better,
             }
         )
+    # Réponse coupée ou item oublié : on redemande une fois les seules citations sans verdict,
+    # plutôt que de les laisser « inconnu ».
+    missing = [i for i, result in enumerate(results) if result["verdict"] == "inconnu"]
+    if missing and retry:
+        again, more = _verify_batch(settings, [batch[i] for i in missing], retry=False)
+        for position, result in zip(missing, again, strict=True):
+            results[position] = result
+        usage = dict(usage)
+        add_usage(usage, more)
     return results, usage
 
 

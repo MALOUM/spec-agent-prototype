@@ -49,7 +49,9 @@ class Settings:
     llm_model_index_label: str = ""
     llm_model_review_label: str = ""
     # Effort de raisonnement des contrôles : "none" le coupe, vide laisse le modèle décider.
-    review_reasoning_citations: str = "none"
+    # Citations : sans raisonnement, un tiers des verdicts changent (bien plus de « partiel » et
+    # de « non »), donc "low" et non "none".
+    review_reasoning_citations: str = "low"
     review_reasoning_coherence: str = "low"
 
     def label_of(self, model: str) -> str:
@@ -95,7 +97,7 @@ def load_settings() -> Settings:
         prompt_cache_ttl_s=float(_env("PROMPT_CACHE_TTL_S", "60")),
         llm_model_index_label=_env("LLM_MODEL_INDEX_LABEL"),
         llm_model_review_label=_env("LLM_MODEL_REVIEW_LABEL"),
-        review_reasoning_citations=_env("REVIEW_REASONING_CITATIONS", "none").lower(),
+        review_reasoning_citations=_env("REVIEW_REASONING_CITATIONS", "low").lower(),
         review_reasoning_coherence=_env("REVIEW_REASONING_COHERENCE", "low").lower(),
     )
 

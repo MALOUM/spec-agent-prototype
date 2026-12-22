@@ -220,3 +220,24 @@ def test_un_appel_au_modele_devient_une_generation_avec_modele_prompt_et_cache(s
     assert span.attributes["langfuse.observation.prompt.version"] == 3
     assert '"input": 12' in span.attributes["langfuse.observation.usage_details"]
     assert len(span.attributes["langfuse.observation.input"]) < 20_000  # le contexte du dépôt est abrégé
+
+
+def test_le_cout_est_envoye_avec_la_generation(spans):
+    from spec_agent import llmtrace
+
+    usage = {"input": 1000, "output": 100, "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 2000}
+    # Modèle connu de LiteLLM derrière un fournisseur sans tarif fixe : détail par les tarifs du modèle.
+    cost = llmtrace.cost_details("openrouter/anthropic/claude-sonnet-5.5", usage)
+    assert cost["input"] == pytest.approx(0.002) and cost["output"] == pytest.approx(0.001)
+    assert cost["cache_read_input_tokens"] == pytest.approx(0.001)
+    assert cost["cache_creation_input_tokens"] == pytest.approx(0.005)
+    assert cost["total"] == pytest.approx(0.009)
+    # Le montant facturé par le fournisseur l'emporte pour le total.
+    assert llmtrace.cost_details("openrouter/anthropic/claude-sonnet-5.5", usage, 0.0123)["total"] == 0.0123
+    assert llmtrace.cost_details("modele-inconnu", usage, 0.5) == {"total": 0.5}
+    assert llmtrace.cost_details("modele-inconnu", usage) == {}
+
+    with tracing.task("run-cout", "relecture"):
+        with llmtrace.generation("appel", "anthropic/claude-haiku-5-5", [{"role": "user", "content": "x"}]) as observed:
+            observed.finish("ok", {"inputTokens": 10, "outputTokens": 2}, 0.00042)
+    assert '"total": 0.00042' in by_name(spans)["appel"].attributes["langfuse.observation.cost_details"]

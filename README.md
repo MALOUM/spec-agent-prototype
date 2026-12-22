@@ -328,7 +328,7 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `REVIEW_ENABLED` | Relecture automatique après la rédaction | `true` |
 | `REVIEW_FIX_IMPRECISE` | Faire reprendre aussi les citations seulement imprécises | `false` |
 | `LLM_MODEL_REVIEW` | Modèle qui confronte les citations au code (vide : `LLM_MODEL_INDEX`) | (vide) |
-| `REVIEW_REASONING_CITATIONS` | Effort de raisonnement du contrôle des citations (`none` le coupe, vide laisse le modèle décider) | `none` |
+| `REVIEW_REASONING_CITATIONS` | Effort de raisonnement du contrôle des citations (`none` le coupe : deux fois plus rapide, mais un tiers des verdicts changent, avec bien plus de « partiel » et de « non ») | `low` |
 | `REVIEW_REASONING_COHERENCE` | Effort de raisonnement du contrôle de cohérence | `low` |
 
 Les autres variables (secrets de Langfuse, URL publiques des consoles) sont commentées dans `.env.example`.
