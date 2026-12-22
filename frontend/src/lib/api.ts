@@ -2,6 +2,7 @@
 // n'y a jamais accès. Le jeton CSRF, lui, ne vit qu'en mémoire (jamais dans le stockage local).
 
 import type {
+  Chat,
   Prompt,
   PromptSummary,
   Regeneration,
@@ -195,6 +196,9 @@ export const api = {
       method: "POST",
       body: { feedback },
     }),
+  chat: (id: string) => json<Chat>(`/runs/${encodeURIComponent(id)}/chat`),
+  chatSend: (id: string, message: string) =>
+    json<Chat>(`/runs/${encodeURIComponent(id)}/chat`, { method: "POST", body: { message } }),
   source: (id: string, path: string, start: number, end: number) =>
     json<SourceExcerpt>(`/runs/${encodeURIComponent(id)}/source`, { params: { path, start, end } }),
   traces: (id: string) => json<TraceSummary>(`/runs/${encodeURIComponent(id)}/traces`),

@@ -91,6 +91,9 @@ class FakeEngine:
     async def start_regeneration(self, **payload: Any) -> str:
         return self._start("regenerate", payload)
 
+    async def start_chat(self, **payload: Any) -> str:
+        return self._start("chat", payload)
+
     async def get_state(self, workflow_run_id: str) -> WorkflowState:
         if self.down:
             raise UpstreamError("Hatchet injoignable")

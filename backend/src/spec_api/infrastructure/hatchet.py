@@ -1,7 +1,7 @@
 """Adaptateur Hatchet : déclenche les workflows du worker et lit leur état.
 
-L'API ne partage aucun code avec le worker. Le contrat tient en deux noms de workflow et à la
-forme de leurs entrées (`GenerateSpecInput`, `SectionInput` dans `spec_agent.workflows`).
+L'API ne partage aucun code avec le worker. Le contrat tient en trois noms de workflow et à la
+forme de leurs entrées (`GenerateSpecInput`, `SectionInput`, `ChatInput` dans `spec_agent.workflows`).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from spec_api.domain.runs import RunStatus
 
 GENERATE_WORKFLOW = "generate-spec"
 REGENERATE_WORKFLOW = "regenerate-section"
+CHAT_WORKFLOW = "chat-turn"
 
 _STATUSES = {
     "QUEUED": RunStatus.QUEUED,
@@ -86,6 +87,10 @@ class HatchetWorkflowEngine:
     async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str) -> str:
         payload = {"run_id": run_id, "section_id": section_id, "feedback": feedback}
         return await self._create(REGENERATE_WORKFLOW, payload, {"run_id": run_id, "section_id": section_id})
+
+    async def start_chat(self, *, run_id: str, turn_id: str, message: str, author: str) -> str:
+        payload = {"run_id": run_id, "turn_id": turn_id, "message": message, "author": author}
+        return await self._create(CHAT_WORKFLOW, payload, {"run_id": run_id, "turn_id": turn_id})
 
     async def get_state(self, workflow_run_id: str) -> WorkflowState:
         hatchet = await self._hatchet()

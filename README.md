@@ -68,9 +68,9 @@ navigateur ──► frontend (nginx, :8080) ──/api──► api (FastAPI) �
 |---|---|
 | Spécifications | Liste des runs, état en direct |
 | Nouvelle spécification | Dépôt GitHub ou archive zip, template, langue |
-| Run | Suivi des six étapes, **activité en direct** (le texte de chaque section pendant qu'il s'écrit, les fichiers lus et les recherches de l'agent), lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, historique avec comparaison, rapport, lien vers les traces |
+| Run | Suivi des six étapes, **activité en direct** (le texte de chaque section pendant qu'il s'écrit, les fichiers lus et les recherches de l'agent), lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, **chat avec l'agent orchestrateur** pour affiner la spec, historique avec comparaison, rapport, lien vers les traces |
 | Templates | Création et modification, avec aperçu du découpage en sections pendant la saisie |
-| Prompts | Les six prompts de l'agent, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
+| Prompts | Les sept prompts des agents, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
 | Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
 | Comptes, Mon compte | Création des comptes par un administrateur, rôles, mots de passe |
 
@@ -85,6 +85,15 @@ worker ──XADD──► Redis (un flux par run) ──XREAD──► api ─�
 - `src/spec_agent/live.py` publie les événements : texte du modèle regroupé par petits paquets, début et fin de chaque appel d'outil (arguments et nombre de lignes, jamais le contenu des fichiers), étapes de préparation et de relecture. Une panne de Redis n'interrompt jamais un run.
 - `GET /api/v1/runs/{id}/activity` les sert en flux continu ; le navigateur se reconnecte seul et reprend après le dernier événement reçu (`Last-Event-ID`). Un run terminé rejoue son historique, conservé sept jours.
 - `EVENTS_REDIS_URL` vide : le suivi en direct est coupé, le reste de l'écran fonctionne comme avant.
+
+### Chat d'affinage : l'agent orchestrateur
+
+Une fois le run terminé, le bouton « Affiner avec l'agent » ouvre un chat à droite de la spécification. On y pose une question sur le code, ou on demande une modification (« détaille cette section », « corrige ce terme partout »).
+
+- **Il cherche, il ne charge pas tout** : l'orchestrateur ne reçoit pas le dépôt dans son contexte. Il travaille avec des outils, comme un développeur : `search_code` (grep), `find_files`, `list_dir`, `read_file`, `read_files` pour le dépôt, `read_sections` et `search_spec` pour la spécification.
+- **Deux façons de modifier** : `edit_section` remplace un passage précis (correction ponctuelle, sans nouvel appel au rédacteur) ; `rewrite_section` confie la réécriture d'une section à l'agent rédacteur existant, avec des consignes que l'orchestrateur rédige à partir de ce qu'il a lu. Chaque modification crée une nouvelle version de la section (l'historique et la comparaison fonctionnent comme pour une régénération), puis la spec est réassemblée. Huit sections au plus par message.
+- **En direct** : la réponse s'écrit dans le chat avec les actions repliables, et une section confiée au rédacteur se réécrit sous les yeux dans la spec. Les références de la réponse ouvrent le code cité.
+- **Technique** : un message lance le workflow Hatchet `chat-turn` (`src/spec_agent/chat.py`). La conversation est conservée sur S3 (`runs/<id>/chat/history.json`), les douze derniers échanges sont rejoués à l'agent. Un seul tour à la fois par run, et pas de régénération manuelle pendant qu'il tourne. Chaque tour a sa trace Langfuse dans la session du run ; les consignes de l'orchestrateur sont le prompt `spec-chat-orchestrator`, modifiable depuis l'écran Prompts.
 
 ### API (`backend/`)
 

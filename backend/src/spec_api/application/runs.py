@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ from spec_api.domain.runs import (
     SourceKind,
     Step,
     StepState,
+    check_chat_message,
     check_feedback,
     check_language,
     check_ref,
@@ -141,6 +143,14 @@ def steps_from_state(state: WorkflowState) -> list[Step]:
         step.started_at = task.started_at
         step.finished_at = task.finished_at
     return steps
+
+
+@dataclass(frozen=True)
+class ChatView:
+    """Conversation avec l'agent orchestrateur. `pending_turn` : tour auquel l'agent répond encore."""
+
+    messages: list[dict[str, Any]]
+    pending_turn: str
 
 
 class RunUseCases:
@@ -410,6 +420,94 @@ class RunUseCases:
         await self._load(run_id)
         return self._activity
 
+    # -- chat d'affinage ---------------------------------------------------------
+    #
+    # La conversation appartient au worker (`chat/history.json` sur S3). L'API ne garde que le
+    # tour en attente (`chat/pending.json`) : c'est ce qui interdit deux tours en même temps.
+
+    async def _chat_state(self, run: Run) -> ChatView:
+        history_key = f"{run.prefix}/chat/history.json"
+        pending_key = f"{run.prefix}/chat/pending.json"
+        history = await self._store.get_json(history_key)
+        messages: list[dict[str, Any]] = (
+            [m for m in (history or {}).get("messages", []) if isinstance(m, dict) and m.get("turn_id")]
+            if isinstance(history, dict)
+            else []
+        )
+        pending = await self._store.get_json(pending_key)
+        if not isinstance(pending, dict) or not pending.get("turn_id"):
+            return ChatView(messages=messages, pending_turn="")
+        turn_id = str(pending["turn_id"])
+        if any(m.get("role") == "assistant" and m["turn_id"] == turn_id for m in messages):
+            await self._store.delete_prefix(pending_key)
+            return ChatView(messages=messages, pending_turn="")
+        if not any(m.get("role") == "user" and m["turn_id"] == turn_id for m in messages):
+            messages.append(
+                {
+                    "id": f"{turn_id}-u",
+                    "turn_id": turn_id,
+                    "role": "user",
+                    "text": str(pending.get("message", "")),
+                    "author": str(pending.get("author", "")),
+                    "at": str(pending.get("at", "")),
+                }
+            )
+        try:
+            state = await self._engine.get_state(str(pending.get("workflow_run_id", "")))
+        except UpstreamError:
+            return ChatView(messages=messages, pending_turn=turn_id)
+        if not state.status.is_terminal:
+            return ChatView(messages=messages, pending_turn=turn_id)
+        # Le workflow s'est arrêté sans réponse (annulé, worker tombé) : le worker n'écrit plus,
+        # l'API peut consigner l'échec dans la conversation.
+        messages.append(
+            {
+                "id": f"{turn_id}-a",
+                "turn_id": turn_id,
+                "role": "assistant",
+                "text": "",
+                "status": "failed",
+                "error": short_error(state.error) or "L'agent n'a pas pu répondre.",
+                "at": self._clock.now().isoformat(timespec="seconds"),
+            }
+        )
+        await self._store.put_text(
+            history_key,
+            json.dumps({"run_id": run.id, "messages": messages}, ensure_ascii=False),
+            "application/json",
+        )
+        await self._store.delete_prefix(pending_key)
+        return ChatView(messages=messages, pending_turn="")
+
+    async def chat(self, run_id: str) -> ChatView:
+        return await self._chat_state(await self._load(run_id))
+
+    async def chat_send(self, actor: User, run_id: str, message: str) -> ChatView:
+        run = await self._load(run_id)
+        message = check_chat_message(message)
+        await self._refresh(run)
+        if run.status is not RunStatus.COMPLETED:
+            raise ConflictError("L'agent ne peut affiner la spécification qu'une fois le run terminé.")
+        if any(not item.status.is_terminal for item in await self._refresh_regenerations(run)):
+            raise ConflictError("Une régénération est en cours : attendez sa fin avant d'écrire à l'agent.")
+        if (await self._chat_state(run)).pending_turn:
+            raise ConflictError("L'agent répond déjà à un message sur ce run.")
+        turn_id = self._tokens.new_id()
+        workflow_run_id = await self._engine.start_chat(
+            run_id=run.id, turn_id=turn_id, message=message, author=actor.display_name
+        )
+        pending = {
+            "turn_id": turn_id,
+            "workflow_run_id": workflow_run_id,
+            "message": message,
+            "author": actor.display_name,
+            "at": self._clock.now().isoformat(timespec="seconds"),
+        }
+        await self._store.put_text(
+            f"{run.prefix}/chat/pending.json", json.dumps(pending, ensure_ascii=False), "application/json"
+        )
+        return await self._chat_state(run)
+
     async def traces(self, run_id: str) -> TraceSummary | None:
         run = await self._load(run_id)
         return await self._traces.run_summary(run.id)
@@ -427,6 +525,8 @@ class RunUseCases:
         if any(not item.status.is_terminal for item in regenerations):
             # L'assemblage réécrit toute la spec : deux régénérations en parallèle se marcheraient dessus.
             raise ConflictError("Une régénération est déjà en cours sur ce run.")
+        if (await self._chat_state(run)).pending_turn:
+            raise ConflictError("L'agent du chat modifie peut-être la spécification : attendez sa réponse.")
         plan = await self._store.get_json(f"{run.prefix}/plan.json")
         known = {s["id"] for s in (plan or {}).get("sections") or []} if isinstance(plan, dict) else set()
         if section_id not in known:

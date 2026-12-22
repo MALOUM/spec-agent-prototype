@@ -18,6 +18,7 @@ REQUESTS = Counter("spec_api_http_requests_total", "Requêtes HTTP", ["method", 
 DURATION = Histogram("spec_api_http_request_duration_seconds", "Durée des requêtes HTTP", ["method", "route"])
 RUNS_CREATED = Counter("spec_api_runs_created_total", "Runs lancés", ["source"])
 REGENERATIONS = Counter("spec_api_regenerations_total", "Sections régénérées")
+CHAT_TURNS = Counter("spec_api_chat_turns_total", "Messages envoyés à l'agent orchestrateur")
 LOGINS = Counter("spec_api_logins_total", "Tentatives de connexion", ["result"])
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{8,64}$")

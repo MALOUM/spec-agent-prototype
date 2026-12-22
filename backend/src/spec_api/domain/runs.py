@@ -175,6 +175,15 @@ def check_language(language: str) -> str:
     return value
 
 
+def check_chat_message(message: str) -> str:
+    value = message.strip()
+    if not value:
+        raise InvalidInputError("Le message est vide.")
+    if len(value) > MAX_FEEDBACK_CHARS:
+        raise InvalidInputError(f"Message trop long (plus de {MAX_FEEDBACK_CHARS} caractères).")
+    return value
+
+
 def check_feedback(feedback: str) -> str:
     value = feedback.strip()
     if not value:

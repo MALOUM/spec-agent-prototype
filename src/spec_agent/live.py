@@ -23,7 +23,8 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, TypeVar
 
 from . import runctx
@@ -83,9 +84,27 @@ def _redis() -> Any:
         return _client
 
 
+_scope: contextvars.ContextVar[str] = contextvars.ContextVar("spec_agent_scope", default="")
+
+
+@contextmanager
+def scope(name: str) -> Iterator[None]:
+    """Range les événements de la tâche dans un fil nommé (un tour de chat, par exemple).
+
+    Un agent rédacteur lancé à l'intérieur garde le fil de sa section.
+    """
+    token = _scope.set(name)
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+
+
 def scope_of(context: runctx.RunContext) -> str:
     if context.step in _SECTION_STEPS and context.section_id:
         return context.section_id
+    if _scope.get():
+        return _scope.get()
     if context.step in _REVIEW_STEPS:
         return REVIEW
     return PREP

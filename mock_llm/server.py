@@ -27,6 +27,36 @@ def _text(content) -> str:
     return ""
 
 
+CHANGE_WORDS = re.compile(r"détaill|réécri|reecri|ajoute|modifi|corrige|restructur|complète|complete", re.IGNORECASE)
+
+
+def decide_chat(messages: list[dict], system_text: str, tool_results: list[str]) -> dict:
+    """Chat d'affinage : cherche, lit, puis répond ; fait réécrire une section si on le demande."""
+    question = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    # Seuls les outils appelés depuis la dernière question comptent (les tours passés sont rejoués en texte).
+    last_user = max(i for i, m in enumerate(messages) if m.get("role") == "user")
+    results = [_text(m.get("content")) for m in messages[last_user + 1 :] if m.get("role") == "tool"]
+    sections = re.findall(r"^- `([^`]+)` : (.+?) \(", system_text, re.MULTILINE)
+    wants_change = bool(CHANGE_WORDS.search(question)) and bool(sections)
+
+    if not results:
+        return {"tool": "search_code", "args": {"pattern": "^(class|def) ", "glob": "*.py"}}
+    if len(results) == 1:
+        hit = re.search(r"^([^\s:]+):(\d+):", results[0], re.MULTILINE)
+        path = hit.group(1) if hit else "pyproject.toml"
+        return {"tool": "read_file", "args": {"path": path, "start_line": 1, "end_line": 12}}
+    header = re.search(r"^# (\S+) — lignes (\d+)-(\d+)", results[1], re.MULTILINE)
+    cite = "`{0}` [{0}:L{1}-L{2}]".format(*header.groups()) if header else "le dépôt"
+    if wants_change and len(results) == 2:
+        target = next((sid for sid, title in sections if title.lower() in question.lower()), sections[0][0])
+        return {"tool": "rewrite_section", "args": {"section_id": target, "instructions": question}}
+    lines = [f"Réponse simulée, après lecture de {cite}."]
+    if wants_change:
+        lines += ["", f"J'ai fait réécrire la section concernée par l'agent rédacteur : {results[2]}"]
+    lines += ["", "> ⚠️ **Incertain** : réponse du faux modèle de test, sans analyse réelle."]
+    return {"text": "\n".join(lines)}
+
+
 def decide(messages: list[dict]) -> dict:
     tool_results = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     user_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "user")
@@ -50,6 +80,10 @@ def decide(messages: list[dict]) -> dict:
         line = re.search(r"^Le fichier .* a été lu par le modèle simulé .*$", user_text, re.MULTILINE)
         edits = [{"old": line.group(0), "new": line.group(0) + " Passage relu par le correcteur simulé."}] if line else []
         return {"text": json.dumps({"edits": edits, "non_resolus": []})}
+
+    # Reconnu au début du prompt seulement : le dépôt analysé, cité plus loin, peut contenir ces mots.
+    if system_text.lstrip().startswith("Tu es l'agent orchestrateur"):
+        return decide_chat(messages, system_text, tool_results)
 
     if not tool_results:
         return {"tool": "list_dir", "args": {"path": ".", "depth": 1}}

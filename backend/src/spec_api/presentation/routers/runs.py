@@ -15,9 +15,11 @@ from spec_api.application.auth import AuthContext
 from spec_api.application.ports import ActivityFeed
 from spec_api.application.runs import RunUseCases
 from spec_api.domain.errors import InvalidInputError
-from spec_api.infrastructure.observability import REGENERATIONS, RUNS_CREATED
+from spec_api.infrastructure.observability import CHAT_TURNS, REGENERATIONS, RUNS_CREATED
 from spec_api.infrastructure.settings import Settings
 from spec_api.presentation.schemas import (
+    ChatIn,
+    ChatOut,
     RegenerateIn,
     RegenerationOut,
     RunCreateIn,
@@ -163,6 +165,21 @@ async def regenerate_section(
     regeneration = await runs.regenerate(context.user, run_id, section_id, body.feedback)
     REGENERATIONS.inc()
     return RegenerationOut.of(regeneration, {context.user.id: context.user.display_name})
+
+
+@router.get("/runs/{run_id}/chat")
+async def get_chat(run_id: str, context: FromDishka[AuthContext], runs: FromDishka[RunUseCases]) -> ChatOut:
+    """Conversation avec l'agent orchestrateur ; le tour en cours se suit dans le fil d'activité."""
+    return ChatOut.of(await runs.chat(run_id))
+
+
+@router.post("/runs/{run_id}/chat", status_code=202)
+async def post_chat(
+    run_id: str, body: ChatIn, context: FromDishka[AuthContext], runs: FromDishka[RunUseCases]
+) -> ChatOut:
+    view = await runs.chat_send(context.user, run_id, body.message)
+    CHAT_TURNS.inc()
+    return ChatOut.of(view)
 
 
 @router.get("/runs/{run_id}/source")

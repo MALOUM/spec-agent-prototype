@@ -126,6 +126,39 @@ export interface Regeneration {
   finished_at: string | null;
 }
 
+export interface ChatAction {
+  name: string;
+  input: Record<string, unknown>;
+  ok: boolean;
+}
+
+export interface ChatChange {
+  id: string;
+  title: string;
+  version: number;
+  /** "edit" : passage remplacé ; "rewrite" : section réécrite par l'agent rédacteur. */
+  how: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  turn_id: string;
+  role: "user" | "assistant";
+  text: string;
+  author: string;
+  at: string;
+  status: string;
+  error: string;
+  actions: ChatAction[];
+  changed_sections: ChatChange[];
+}
+
+export interface Chat {
+  messages: ChatMessage[];
+  /** Tour auquel l'agent répond encore ; vide sinon. */
+  pending_turn: string;
+}
+
 export interface RunDetail {
   run: Run;
   steps: Step[];

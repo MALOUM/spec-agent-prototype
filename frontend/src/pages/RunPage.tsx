@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
+import { ChatButton, ChatPanel } from "../components/ChatPanel";
 import { LiveActivity, ScopeStream } from "../components/LiveActivity";
 import { Markdown } from "../components/Markdown";
 import { SourcePanel } from "../components/SourcePanel";
@@ -348,10 +349,13 @@ function SpecView({
   detail,
   regenerating,
   activity,
+  live,
 }: {
   detail: RunDetail;
   regenerating: Map<string, Regeneration>;
   activity: ActivityState;
+  /** Une régénération ou un tour de chat est en cours : une section peut être en train d'être réécrite. */
+  live: boolean;
 }) {
   const runId = detail.run.id;
   const editable = detail.run.status === "completed";
@@ -398,7 +402,7 @@ function SpecView({
         {sections.map((section) => {
           const pending = regenerating.get(section.id);
           const scope = activity.scopes[section.id];
-          const liveScope = pending && scope?.regeneration && scope.state === "running" ? scope : null;
+          const liveScope = (pending || live) && scope?.regeneration && scope.state === "running" ? scope : null;
           return (
             <Card key={section.id} className="scroll-mt-6 overflow-hidden">
               <div id={`section-${section.id}`} className="scroll-mt-6" />
@@ -646,8 +650,21 @@ function RunView({ runId }: { runId: string }) {
     },
   });
   const detail = query.data;
+  const completed = detail?.run.status === "completed";
+  const chatQuery = useQuery({
+    queryKey: ["chat", runId],
+    queryFn: () => api.chat(runId),
+    enabled: completed,
+    refetchInterval: (state) => (state.state.data?.pending_turn ? 2000 : false),
+  });
+  const chatPending = chatQuery.data?.pending_turn ?? "";
+  // Ouvert par l'utilisateur, ou d'office quand l'agent est en train de répondre.
+  const [chatChoice, setChatChoice] = useState<boolean | null>(null);
+  const chatOpen = completed && (chatChoice ?? Boolean(chatPending));
+  const [chatCitation, setChatCitation] = useState<Citation | null>(null);
   const live = Boolean(
-    detail && (isActive(detail.run.status) || detail.regenerations.some((item) => isActive(item.status))),
+    detail &&
+      (isActive(detail.run.status) || detail.regenerations.some((item) => isActive(item.status)) || chatPending),
   );
   const activity = useActivity(detail ? runId : "", live);
 
@@ -659,12 +676,14 @@ function RunView({ runId }: { runId: string }) {
 
   // Le contenu des sections change quand le run se termine ou qu'une régénération aboutit.
   const fingerprint = detail
-    ? `${detail.run.status}|${detail.sections.filter((s) => s.written).length}|${detail.regenerations.map((r) => r.status).join(",")}`
+    ? `${detail.run.status}|${detail.sections.filter((s) => s.written).length}|${detail.regenerations.map((r) => r.status).join(",")}|${chatPending}|${chatQuery.data?.messages.length ?? 0}`
     : "";
   const previous = useRef(fingerprint);
   useEffect(() => {
     if (previous.current && fingerprint && previous.current !== fingerprint) {
       void queryClient.invalidateQueries({ queryKey: ["sections", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["history", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
       void queryClient.invalidateQueries({ queryKey: ["runs"] });
     }
     previous.current = fingerprint;
@@ -719,8 +738,14 @@ function RunView({ runId }: { runId: string }) {
   const tab: Tab = requested === "suivi" || requested === "spec" || requested === "rapport" ? requested : done ? "spec" : "suivi";
   const written = detail.sections.filter((section) => section.written).length;
 
+  const openSection = (id: string) => {
+    setParams({ onglet: "spec" }, { replace: true });
+    // L'onglet doit être affiché avant de pouvoir faire défiler jusqu'à la section.
+    window.setTimeout(() => document.getElementById(`section-${id}`)?.scrollIntoView({ behavior: "smooth" }), 80);
+  };
+
   return (
-    <>
+    <div className={cn(chatOpen && "xl:pr-[25rem]")}>
       <PageHeader
         back={back}
         title={
@@ -800,7 +825,7 @@ function RunView({ runId }: { runId: string }) {
       </div>
 
       {tab === "suivi" && <Progress detail={detail} activity={activity} live={active} />}
-      {tab === "spec" && <SpecView detail={detail} regenerating={regenerating} activity={activity} />}
+      {tab === "spec" && <SpecView detail={detail} regenerating={regenerating} activity={activity} live={live} />}
       {tab === "rapport" && <Report detail={detail} />}
 
       <Dialog
@@ -823,6 +848,20 @@ function RunView({ runId }: { runId: string }) {
           Run <span className="font-mono text-ink">{run.id}</span> sur <span className="font-medium text-ink">{run.repo}</span>.
         </p>
       </Dialog>
-    </>
+
+      {done && !chatOpen && <ChatButton onClick={() => setChatChoice(true)} busy={Boolean(chatPending)} />}
+      {chatOpen && (
+        <ChatPanel
+          runId={run.id}
+          chat={chatQuery.data}
+          activity={activity}
+          sections={detail.sections}
+          onClose={() => setChatChoice(false)}
+          onCitation={setChatCitation}
+          onOpenSection={openSection}
+        />
+      )}
+      {chatCitation && <SourcePanel runId={run.id} citation={chatCitation} onClose={() => setChatCitation(null)} />}
+    </div>
   );
 }

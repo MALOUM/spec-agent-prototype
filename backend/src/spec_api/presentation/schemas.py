@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from spec_api.application.ports import ServiceHealth, SourceExcerpt, TraceSummary
-from spec_api.application.runs import RunDetail, SectionVersion, SectionView, UploadedZip
+from spec_api.application.runs import ChatView, RunDetail, SectionVersion, SectionView, UploadedZip
 from spec_api.domain.prompts import PromptSummary, PromptVersion
 from spec_api.domain.runs import Regeneration, Run
 from spec_api.domain.templates import ParsedTemplate, Template, parse_template
@@ -148,6 +148,79 @@ class RunCreateIn(Input):
 
 class RegenerateIn(Input):
     feedback: str = Field(min_length=1, max_length=4000)
+
+
+class ChatIn(Input):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class ChatActionOut(BaseModel):
+    name: str
+    input: dict[str, Any]
+    ok: bool
+
+
+class ChatChangeOut(BaseModel):
+    id: str
+    title: str
+    version: int
+    how: str
+
+
+class ChatMessageOut(BaseModel):
+    id: str
+    turn_id: str
+    role: str
+    text: str
+    author: str
+    at: str
+    status: str
+    error: str
+    actions: list[ChatActionOut]
+    changed_sections: list[ChatChangeOut]
+
+    @classmethod
+    def of(cls, item: dict[str, Any]) -> ChatMessageOut:
+        def dicts(key: str) -> list[dict[str, Any]]:
+            value = item.get(key)
+            return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+        return cls(
+            id=str(item.get("id", "")),
+            turn_id=str(item.get("turn_id", "")),
+            role="assistant" if item.get("role") == "assistant" else "user",
+            text=str(item.get("text", "")),
+            author=str(item.get("author", "")),
+            at=str(item.get("at", "")),
+            status=str(item.get("status", "done")),
+            error=str(item.get("error", "")),
+            actions=[
+                ChatActionOut(
+                    name=str(a.get("name", "")),
+                    input=a["input"] if isinstance(a.get("input"), dict) else {},
+                    ok=bool(a.get("ok", True)),
+                )
+                for a in dicts("actions")
+            ],
+            changed_sections=[
+                ChatChangeOut(
+                    id=str(c.get("id", "")),
+                    title=str(c.get("title", "")),
+                    version=int(c.get("version", 0) or 0),
+                    how=str(c.get("how", "")),
+                )
+                for c in dicts("changed_sections")
+            ],
+        )
+
+
+class ChatOut(BaseModel):
+    messages: list[ChatMessageOut]
+    pending_turn: str
+
+    @classmethod
+    def of(cls, view: ChatView) -> ChatOut:
+        return cls(messages=[ChatMessageOut.of(m) for m in view.messages], pending_turn=view.pending_turn)
 
 
 class StepOut(BaseModel):

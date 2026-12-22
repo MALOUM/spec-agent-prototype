@@ -87,6 +87,11 @@ describe("toolLabel", () => {
     expect(toolLabel("read_file", { path: "a.py", start_line: 10, end_line: 40 })).toBe("Lit a.py (lignes 10 à 40)");
     expect(toolLabel("read_files", { requests: [{ path: "a.py" }, { path: "b.py" }] })).toBe("Lit 2 fichiers : a.py, b.py");
     expect(toolLabel("search_code", { pattern: "def main", glob: "*.py" })).toBe("Cherche « def main » dans *.py");
+    expect(toolLabel("read_sections", { section_ids: [] })).toBe("Relit toute la spécification");
+    expect(toolLabel("read_sections", { section_ids: ["archi"] })).toBe("Relit la section archi");
+    expect(toolLabel("search_spec", { pattern: "port" })).toBe("Cherche « port » dans la spécification");
+    expect(toolLabel("edit_section", { section_id: "archi" })).toBe("Corrige un passage de archi");
+    expect(toolLabel("rewrite_section", { section_id: "archi" })).toBe("Fait réécrire archi par l'agent rédacteur");
     expect(toolLabel("autre", {})).toBe("autre");
   });
 });

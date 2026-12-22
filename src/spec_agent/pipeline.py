@@ -187,6 +187,49 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     return meta
 
 
+def patch_section(
+    settings: Settings, storage: Storage, run_id: str, section_id: str, old_text: str, new_text: str, note: str = ""
+) -> dict:
+    """Remplace un passage précis d'une section (correction ponctuelle demandée dans le chat).
+
+    Le passage doit apparaître une seule fois. La version précédente rejoint l'historique.
+    """
+    prefix = run_prefix(run_id)
+    plan_data = storage.get_json(f"{prefix}/plan.json")
+    if not any(s["id"] == section_id for s in plan_data["sections"]):
+        known = ", ".join(s["id"] for s in plan_data["sections"])
+        raise KeyError(f"Section inconnue : {section_id}. Sections disponibles : {known}")
+    md_key = f"{prefix}/sections/{section_id}.md"
+    meta_key = f"{prefix}/sections/{section_id}.json"
+    markdown = storage.get_text(md_key)
+    count = markdown.count(old_text) if old_text else 0
+    if count == 0:
+        raise ValueError("Passage introuvable dans la section : recopie-le à l'identique après l'avoir relu.")
+    if count > 1:
+        raise ValueError(f"Passage présent {count} fois dans la section : élargis-le pour qu'il soit unique.")
+    updated = markdown.replace(old_text, new_text, 1).strip()
+    if not updated:
+        raise ValueError("La section ne peut pas être vidée.")
+    explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
+    updated, repaired = repair_paths(updated, explorer)
+
+    meta = storage.get_json(meta_key)
+    version = int(meta.get("version", 1)) + 1
+    storage.put_text(f"{prefix}/sections/history/{section_id}.v{version - 1}.md", markdown)
+    meta.update(
+        {
+            "version": version,
+            "feedback": note,
+            "repaired_citations": repaired,
+            "checks": check_section(updated, explorer),
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    )
+    storage.put_text(md_key, updated)
+    storage.put_json(meta_key, meta)
+    return meta
+
+
 def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
     """Relit toutes les sections d'un run et corrige les défauts trouvés.
 

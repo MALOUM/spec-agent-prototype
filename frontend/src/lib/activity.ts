@@ -57,6 +57,9 @@ export const EMPTY_ACTIVITY: ActivityState = { scopes: {}, order: [], events: 0 
 export const PREP = "prep";
 export const REVIEW = "review";
 export const END = "end";
+/** Fils des tours de chat (`chat:<tour>`) : affichés dans le panneau de chat, pas dans le suivi. */
+export const CHAT_PREFIX = "chat:";
+export const chatScope = (turnId: string): string => `${CHAT_PREFIX}${turnId}`;
 
 const FIXED_TITLES: Record<string, string> = {
   [PREP]: "Préparation",
@@ -199,6 +202,16 @@ export function toolLabel(name: string, input: Record<string, unknown>): string 
     }
     case "find_files":
       return `Cherche les fichiers ${text("glob")}`;
+    case "read_sections": {
+      const ids = Array.isArray(input["section_ids"]) ? (input["section_ids"] as unknown[]).map(String) : [];
+      return ids.length ? `Relit ${ids.length > 1 ? "les sections" : "la section"} ${ids.slice(0, 3).join(", ")}${ids.length > 3 ? "…" : ""}` : "Relit toute la spécification";
+    }
+    case "search_spec":
+      return `Cherche « ${text("pattern")} » dans la spécification`;
+    case "edit_section":
+      return `Corrige un passage de ${text("section_id")}`;
+    case "rewrite_section":
+      return `Fait réécrire ${text("section_id")} par l'agent rédacteur`;
     case "search_code":
       return `Cherche « ${text("pattern")} »${text("glob") ? ` dans ${text("glob")}` : ""}`;
     case "file_symbols":

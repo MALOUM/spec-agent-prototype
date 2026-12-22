@@ -13,7 +13,7 @@ from datetime import timedelta
 from hatchet_sdk import Context, Hatchet, NonRetryableError
 from pydantic import BaseModel
 
-from . import pipeline, tracing
+from . import chat, pipeline, tracing
 from .config import load_settings
 from .repo import RepoError
 from .storage import Storage
@@ -195,4 +195,28 @@ def reassemble(input: SectionInput, ctx: Context) -> dict:
         return pipeline.assemble(settings, storage, input.run_id)
 
 
-WORKFLOWS = [generate_spec, write_section, regenerate_section]
+class ChatInput(BaseModel):
+    run_id: str
+    turn_id: str
+    message: str
+    author: str = ""
+
+
+@hatchet.task(name="chat-turn", input_validator=ChatInput, execution_timeout=timedelta(minutes=45))
+def chat_turn(input: ChatInput, ctx: Context) -> dict:
+    """Un tour du chat d'affinage : l'agent orchestrateur répond et modifie la spec au besoin."""
+    settings, storage = _deps()
+    with tracing.task(
+        input.run_id,
+        "chat",
+        trace_key=f"{input.run_id}:chat:{input.turn_id}",
+        trace_name=f"chat {input.run_id}",
+        input={"message": input.message},
+    ):
+        reply = chat.run_turn(settings, storage, input.run_id, input.turn_id, input.message, input.author)
+        tracing.annotate(output={"status": reply["status"], "sections": [c["id"] for c in reply["changed_sections"]]})
+    ctx.log(f"Chat {input.turn_id} : {reply['status']}, {len(reply['changed_sections'])} section(s) modifiée(s)")
+    return {"status": reply["status"], "changed_sections": reply["changed_sections"]}
+
+
+WORKFLOWS = [generate_spec, write_section, regenerate_section, chat_turn]

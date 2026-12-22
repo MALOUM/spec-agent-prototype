@@ -7,6 +7,7 @@ import {
   FileText,
   FolderTree,
   LoaderCircle,
+  PenLine,
   Radio,
   Search,
   Shapes,
@@ -17,6 +18,7 @@ import {
   type ActivityItem,
   type ActivityScope,
   type ActivityState,
+  CHAT_PREFIX,
   currentAction,
   END,
   groupItems,
@@ -25,6 +27,7 @@ import {
   REVIEW,
   toolLabel,
 } from "../lib/activity";
+import type { Citation } from "../lib/citations";
 import { cn } from "../lib/cn";
 import { Markdown } from "./Markdown";
 import { Card, CardHeader } from "./ui";
@@ -44,12 +47,14 @@ function ToolIcon({ name }: { name: string }) {
   if (name === "list_dir") return <FolderTree className={className} aria-hidden />;
   if (name === "search_code" || name === "find_files") return <Search className={className} aria-hidden />;
   if (name === "file_symbols") return <Shapes className={className} aria-hidden />;
+  if (name === "edit_section" || name === "rewrite_section") return <PenLine className={className} aria-hidden />;
+  if (name === "search_spec") return <Search className={className} aria-hidden />;
   if (name === "read_file" || name === "read_files") return <FileText className={className} aria-hidden />;
   return <FileSearch className={className} aria-hidden />;
 }
 
 /** Appels d'outils consécutifs, repliés en une ligne comme les étapes de travail d'un assistant. */
-function ToolGroup({ tools }: { tools: Tool[] }) {
+export function ToolGroup({ tools }: { tools: Tool[] }) {
   const [open, setOpen] = useState(false);
   const last = tools[tools.length - 1];
   if (!last) return null;
@@ -59,7 +64,7 @@ function ToolGroup({ tools }: { tools: Tool[] }) {
     ? toolLabel(last.name, last.input)
     : tools.length === 1
       ? toolLabel(last.name, last.input)
-      : `A consulté le dépôt · ${tools.length} actions`;
+      : `${tools.length} actions`;
 
   return (
     <div className="my-3 rounded-xl border border-line bg-raised/40 text-sm">
@@ -94,7 +99,15 @@ function ToolGroup({ tools }: { tools: Tool[] }) {
 }
 
 /** Le fil d'un sujet : texte qui s'écrit, actions repliées, étapes intermédiaires. */
-export function ScopeStream({ scope, compact }: { scope: ActivityScope; compact?: boolean }) {
+export function ScopeStream({
+  scope,
+  compact,
+  onCitation,
+}: {
+  scope: ActivityScope;
+  compact?: boolean;
+  onCitation?: (citation: Citation) => void;
+}) {
   const groups = useMemo(() => groupItems(scope.items), [scope.items]);
   const running = scope.state === "running";
   const lastText = groups.findLastIndex((group) => group.type === "text");
@@ -121,7 +134,9 @@ export function ScopeStream({ scope, compact }: { scope: ActivityScope; compact?
             </p>
           );
         }
-        return <Markdown key={group.key} markdown={group.text} streaming={running && index === lastText} />;
+        return (
+          <Markdown key={group.key} markdown={group.text} streaming={running && index === lastText} onCitation={onCitation} />
+        );
       })}
     </div>
   );
@@ -164,7 +179,7 @@ export function LiveActivity({
     // Fils de sections absentes du plan connu (plan pas encore chargé).
     for (const id of activity.order) {
       const extra = scope(id);
-      if (extra && ![PREP, REVIEW, END].includes(id) && !known.has(id)) list.push({ id, title: extra.title, scope: extra });
+      if (extra && ![PREP, REVIEW, END].includes(id) && !known.has(id) && !id.startsWith(CHAT_PREFIX)) list.push({ id, title: extra.title, scope: extra });
     }
     if (scope(REVIEW)) list.push({ id: REVIEW, title: "Relecture automatique", scope: scope(REVIEW) });
     if (scope(END)) list.push({ id: END, title: "Assemblage", scope: scope(END) });
