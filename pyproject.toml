@@ -9,6 +9,8 @@ dependencies = [
     "boto3>=1.40",
     "pydantic>=2.9",
     "httpx>=0.27",
+    # Versions 0.x : les grammaires sont dans le paquet, aucun téléchargement à l'exécution.
+    "tree-sitter-language-pack>=0.13,<1",
 ]
 
 [project.optional-dependencies]

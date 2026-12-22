@@ -1,6 +1,7 @@
 """Workflows Hatchet : découpage du travail, parallélisme et reprises.
 
-- `generate-spec` : ingest -> plan -> write_sections (une tâche enfant par section) -> assemble
+- `generate-spec` : ingest -> plan -> index -> write_sections (une tâche enfant par section)
+  -> review -> assemble
 - `write-section` : tâche unitaire, un agent Strands par appel, rejouable seule
 - `regenerate-section` : boucle humaine, réécrit une section avec le retour du relecteur
 """
@@ -18,6 +19,10 @@ from .repo import RepoError
 from .storage import Storage
 
 hatchet = Hatchet()
+
+# Les tâches enfants sont mises en file toutes ensemble et attendent un slot libre : le délai
+# d'attente par défaut de Hatchet (5 minutes) fait échouer le run sur un gros dépôt.
+QUEUE_TIMEOUT = timedelta(hours=2)
 
 
 class GenerateSpecInput(BaseModel):
@@ -43,6 +48,7 @@ def _deps():
 @hatchet.task(
     name="write-section",
     input_validator=SectionInput,
+    schedule_timeout=QUEUE_TIMEOUT,
     execution_timeout=timedelta(minutes=30),
     retries=2,
     backoff_factor=2.0,
@@ -80,11 +86,25 @@ def plan(input: GenerateSpecInput, ctx: Context) -> dict:
         "file_count": data["overview"]["file_count"],
         "context_mode": data["context"]["mode"],
         "context_tokens": data["context"]["tokens"],
-        "shared_context": bool(data["context"]["key"]) and settings.prompt_cache,
+        "shared_context": bool(data["context"]["key"] or data["context"]["mode"] == "index")
+        and settings.prompt_cache,
     }
 
 
-@generate_spec.task(parents=[plan], execution_timeout=timedelta(hours=2))
+@generate_spec.task(parents=[plan], execution_timeout=timedelta(minutes=30), retries=1)
+def index(input: GenerateSpecInput, ctx: Context) -> dict:
+    """Construit la carte du dépôt (tree-sitter, puis un rôle par fichier) si elle n'existe pas déjà."""
+    settings, storage = _deps()
+    result = pipeline.build_index(settings, storage, input.run_id)
+    if result["indexed"]:
+        ctx.log(
+            f"Index : {result['files']} fichiers, {result['symbols']} symboles, "
+            f"{result['roles_described']} rôles écrits, {result['roles_reused']} repris"
+        )
+    return {key: result.get(key) for key in ("indexed", "reused", "files", "symbols")}
+
+
+@generate_spec.task(parents=[plan, index], execution_timeout=timedelta(hours=2))
 async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
     plan_output = ctx.task_output(plan)
     section_ids = plan_output["section_ids"]
@@ -106,7 +126,18 @@ async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
     return {"sections": done + len(results)}
 
 
-@generate_spec.task(parents=[write_sections], execution_timeout=timedelta(minutes=5), retries=1)
+@generate_spec.task(parents=[write_sections], execution_timeout=timedelta(hours=1), retries=1)
+def review(input: GenerateSpecInput, ctx: Context) -> dict:
+    """Relecture automatique : citations, cohérence entre sections, diagrammes, puis corrections."""
+    settings, storage = _deps()
+    if not settings.review_enabled:
+        return {"reviewed": 0}
+    result = pipeline.review_run(settings, storage, input.run_id)
+    ctx.log(f"Relecture : {result}")
+    return result
+
+
+@generate_spec.task(parents=[review], execution_timeout=timedelta(minutes=5), retries=1)
 def assemble(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
     return pipeline.assemble(settings, storage, input.run_id)

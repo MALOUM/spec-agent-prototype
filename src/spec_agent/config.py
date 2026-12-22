@@ -15,6 +15,7 @@ def _env(name: str, default: str = "") -> str:
 @dataclass(frozen=True)
 class Settings:
     llm_model: str
+    llm_model_index: str
     llm_api_key: str
     llm_api_base: str
     llm_max_tokens: int
@@ -27,11 +28,17 @@ class Settings:
     worker_slots: int
     repo_pack_max_tokens: int
     prompt_cache: bool
+    index_enabled: bool
+    review_enabled: bool
+    review_fix_imprecise: bool
+    llm_model_review: str
 
 
 def load_settings() -> Settings:
+    model = _env("LLM_MODEL", "anthropic/claude-sonnet-5-5")
     return Settings(
-        llm_model=_env("LLM_MODEL", "anthropic/claude-sonnet-5-5"),
+        llm_model=model,
+        llm_model_index=_env("LLM_MODEL_INDEX") or model,
         llm_api_key=_env("LLM_API_KEY"),
         llm_api_base=_env("LLM_API_BASE"),
         llm_max_tokens=int(_env("LLM_MAX_TOKENS", "16000")),
@@ -44,6 +51,10 @@ def load_settings() -> Settings:
         worker_slots=int(_env("WORKER_SLOTS", "4")),
         repo_pack_max_tokens=int(_env("REPO_PACK_MAX_TOKENS", "120000")),
         prompt_cache=_env("PROMPT_CACHE", "true").lower() not in ("0", "false", "no"),
+        index_enabled=_env("INDEX_ENABLED", "true").lower() not in ("0", "false", "no"),
+        review_enabled=_env("REVIEW_ENABLED", "true").lower() not in ("0", "false", "no"),
+        review_fix_imprecise=_env("REVIEW_FIX_IMPRECISE", "false").lower() in ("1", "true", "yes"),
+        llm_model_review=_env("LLM_MODEL_REVIEW") or _env("LLM_MODEL_INDEX") or model,
     )
 
 

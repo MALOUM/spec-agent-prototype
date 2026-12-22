@@ -23,6 +23,37 @@ def find_citations(markdown: str) -> list[tuple[str, int, int]]:
     return found
 
 
+def repair_paths(markdown: str, explorer: RepoExplorer) -> tuple[str, int]:
+    """Complète les chemins abrégés ([app.py:L3] pour src/pkg/app.py).
+
+    Un chemin introuvable est remplacé seulement si un seul fichier du dépôt se termine par
+    lui : dans le doute, la citation est laissée telle quelle et signalée invalide.
+    """
+    all_files: list[str] | None = None
+    resolved: dict[str, str | None] = {}
+    fixed = 0
+
+    def replace(match: re.Match) -> str:
+        nonlocal all_files, fixed
+        path = match.group(1)
+        if path not in resolved:
+            resolved[path] = None
+            if explorer.line_count(path) is None:
+                if all_files is None:
+                    all_files = [explorer.rel(f) for f in explorer.iter_files()]
+                suffix = "/" + path.lstrip("./")
+                candidates = [f for f in all_files if f.endswith(suffix)]
+                if len(candidates) == 1:
+                    resolved[path] = candidates[0]
+        target = resolved[path]
+        if target is None:
+            return match.group(0)
+        fixed += 1
+        return f"[{target}:{match.group(2)}]"
+
+    return CITATION_RE.sub(replace, markdown), fixed
+
+
 UNCERTAIN_RE = re.compile(r"^>\s*⚠️", re.MULTILINE)
 MERMAID_RE = re.compile(r"```mermaid\s*\n(.*?)```", re.DOTALL)
 MERMAID_TYPES = (

@@ -80,3 +80,17 @@ def test_citation_variants(explorer):
     checks = check_section(markdown, explorer)
     assert checks["citations"] == 6  # « [note: 12] » n'est pas une citation
     assert checks["invalid_citations"] == ["src/app.py:L9 (le fichier a 4 lignes)", "x:L1 (fichier introuvable)"]
+
+
+def test_repair_abbreviated_citation_paths(explorer):
+    from spec_agent.citations import check_section, repair_paths
+
+    (explorer.root / "lib").mkdir()
+    (explorer.root / "lib" / "util.py").write_text("a\nb\n")
+    (explorer.root / "src" / "util.py").write_text("a\nb\n")
+    text = "Voir [app.py:L3-L4], [src/app.py:L1], [util.py:L1] et [absent.py:L1]."
+    fixed, count = repair_paths(text, explorer)
+    # app.py est unique : complété. util.py est ambigu et absent.py introuvable : laissés tels quels.
+    assert fixed == "Voir [src/app.py:L3-L4], [src/app.py:L1], [util.py:L1] et [absent.py:L1]."
+    assert count == 1
+    assert len(check_section(fixed, explorer)["invalid_citations"]) == 2

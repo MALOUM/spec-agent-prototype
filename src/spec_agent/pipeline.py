@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import agent as agent_mod
+from . import index as index_mod
 from . import repopack
-from .citations import check_section
+from . import review as review_mod
+from .citations import check_section, repair_paths
 from .config import Settings
 from .repo import RepoExplorer, download_github_zip, extract_zip
 from .storage import Storage, run_prefix
@@ -54,6 +58,11 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
     else:
         context.pop("path")
         context["key"] = ""
+    if context["mode"] != "full" and settings.index_enabled:
+        # Dépôt trop gros pour le pack complet : on l'indexe une fois, les sections
+        # s'appuient ensuite sur sa carte au lieu de réexplorer chacune le dépôt.
+        prefix_index = index_mod.index_prefix(source["repo"], settings.work_dir / run_id / "repo.zip")
+        context = {"mode": "index", "tokens": 0, "key": "", "index_prefix": prefix_index}
     data = {
         "run_id": run_id,
         "context": context,
@@ -67,6 +76,39 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
     return data
 
 
+def agent_context(settings: Settings, storage: Storage, run_id: str, plan_data: dict) -> tuple[RepoExplorer, dict]:
+    """Dépôt local et arguments communs à tous les agents d'un run (rédaction, relecture)."""
+    source = plan_data["source"]
+    explorer = local_repo(settings, storage, run_id, source["zip_key"])
+    context = plan_data.get("context") or {"mode": "tools", "key": ""}
+    repo_pack = ""
+    index_entries = None
+    if context.get("key"):
+        pack_path = settings.work_dir / run_id / "repo-pack.md"
+        if not pack_path.exists():
+            storage.download_file(context["key"], pack_path)
+        repo_pack = pack_path.read_text(encoding="utf-8", errors="replace")
+    if context["mode"] == "index":
+        ipfx = context["index_prefix"]
+        index_entries = storage.get_json(f"{ipfx}/catalog.json")
+        repo_pack = json.dumps(
+            {
+                "overview": storage.get_text(f"{ipfx}/overview.md"),
+                "catalog": index_mod.render_catalog(index_entries),
+            }
+        )
+    return explorer, {
+        "repo": source["repo"],
+        "commit_sha": source.get("commit_sha", ""),
+        "overview": plan_data["overview"],
+        "language": plan_data["language"],
+        "context_mode": context["mode"],
+        "repo_pack": repo_pack,
+        "code_only": bool(context.get("code_only")),
+        "index_entries": index_entries,
+    }
+
+
 def write_section(settings: Settings, storage: Storage, run_id: str, section_id: str, feedback: str = "") -> dict:
     prefix = run_prefix(run_id)
     plan_data = storage.get_json(f"{prefix}/plan.json")
@@ -74,16 +116,7 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     if section is None:
         known = ", ".join(s["id"] for s in plan_data["sections"])
         raise KeyError(f"Section inconnue : {section_id}. Sections disponibles : {known}")
-    source = plan_data["source"]
-    explorer = local_repo(settings, storage, run_id, source["zip_key"])
-
-    context = plan_data.get("context") or {"mode": "tools", "key": ""}
-    repo_pack = ""
-    if context.get("key"):
-        pack_path = settings.work_dir / run_id / "repo-pack.md"
-        if not pack_path.exists():
-            storage.download_file(context["key"], pack_path)
-        repo_pack = pack_path.read_text(encoding="utf-8", errors="replace")
+    explorer, common = agent_context(settings, storage, run_id, plan_data)
 
     md_key = f"{prefix}/sections/{section_id}.md"
     meta_key = f"{prefix}/sections/{section_id}.json"
@@ -93,21 +126,17 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     draft = agent_mod.write_section(
         settings,
         explorer,
-        repo=source["repo"],
-        commit_sha=source.get("commit_sha", ""),
-        overview=plan_data["overview"],
         outline=[s["title"] for s in plan_data["sections"]],
         title=section["title"],
         instructions=section["instructions"],
-        language=plan_data["language"],
         feedback=feedback,
         previous_markdown=previous_md,
-        context_mode=context["mode"],
-        repo_pack=repo_pack,
-        code_only=bool(context.get("code_only")),
+        **common,
     )
     if not draft.markdown:
         raise RuntimeError(f"Le modèle a renvoyé une section vide pour « {section['title']} »")
+
+    draft.markdown, repaired = repair_paths(draft.markdown, explorer)
 
     version = int(previous_meta.get("version", 0)) + 1
     if previous_md:
@@ -121,12 +150,101 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         "usage": draft.usage,
         "tool_calls": draft.tool_calls,
         "continuations": draft.continuations,
+        "repaired_citations": repaired,
         "checks": check_section(draft.markdown, explorer),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     storage.put_text(md_key, draft.markdown)
     storage.put_json(meta_key, meta)
     return meta
+
+
+def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
+    """Relit toutes les sections d'un run et corrige les défauts trouvés.
+
+    Une section déjà relue (reprise après un échec) n'est pas refaite.
+    """
+    prefix = run_prefix(run_id)
+    plan_data = storage.get_json(f"{prefix}/plan.json")
+    explorer, common = agent_context(settings, storage, run_id, plan_data)
+    sections = []
+    for section in plan_data["sections"]:
+        sid = section["id"]
+        meta = storage.get_json(f"{prefix}/sections/{sid}.json")
+        sections.append(
+            {
+                "id": sid,
+                "title": section["title"],
+                "markdown": storage.get_text(f"{prefix}/sections/{sid}.md"),
+                "meta": meta,
+            }
+        )
+    todo = [s for s in sections if "review" not in s["meta"]]
+    if not todo:
+        return {"reviewed": 0}
+
+    # 1. Contrôles : citations de chaque section, cohérence de l'ensemble, diagrammes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        coherence = pool.submit(review_mod.find_contradictions, settings, sections)
+        verified = list(pool.map(lambda s: review_mod.verify_citations(settings, explorer, s["markdown"]), todo))
+        contradictions, coherence_usage = coherence.result()
+    storage.put_json(f"{prefix}/review.json", {"contradictions": contradictions, "usage": coherence_usage})
+
+    # 2. Correction ciblée, section par section.
+    def correct(item: tuple[dict, tuple[list[dict], dict]]) -> dict:
+        section, (verdicts, verify_usage) = item
+        markdown, ranges_fixed = review_mod.fix_line_ranges(section["markdown"], verdicts)
+        diagrams = review_mod.mermaid_errors(markdown)
+        issues = review_mod.section_issues(
+            verdicts,
+            contradictions,
+            section["id"],
+            section["meta"]["checks"]["invalid_citations"],
+            diagrams or [],
+            include_imprecise=settings.review_fix_imprecise,
+        )
+        counts = {v: sum(1 for r in verdicts if r["verdict"] == v) for v in ("oui", "partiel", "non", "inconnu")}
+        review = {
+            "citations_checked": len(verdicts),
+            "verdicts": counts,
+            "ranges_fixed": ranges_fixed,
+            "issues": len(issues),
+            "edits_applied": 0,
+            "edits_rejected": 0,
+            "unresolved": [],
+            "tool_calls": 0,
+            "usage": {},
+            "verify_usage": verify_usage,
+            "mermaid_checked": diagrams is not None,
+        }
+        if issues:
+            result = review_mod.correct_section(settings, explorer, common, section["title"], markdown, issues)
+            markdown, _ = repair_paths(review_mod.strip_uncertain_duplicates(result.pop("markdown")), explorer)
+            review.update(result)
+        return {"section": section, "markdown": markdown, "review": review}
+
+    with ThreadPoolExecutor(max_workers=max(1, settings.worker_slots)) as pool:
+        results = list(pool.map(correct, zip(todo, verified)))
+
+    for result in results:
+        section, markdown, meta = result["section"], result["markdown"], result["section"]["meta"]
+        sid = section["id"]
+        if markdown != section["markdown"]:
+            storage.put_text(f"{prefix}/sections/history/{sid}.avant-relecture.md", section["markdown"])
+            storage.put_text(f"{prefix}/sections/{sid}.md", markdown)
+        meta["checks"] = check_section(markdown, explorer)
+        errors = review_mod.mermaid_errors(markdown)
+        if errors:
+            meta["checks"]["mermaid_issues"] += errors
+        meta["review"] = result["review"]
+        storage.put_json(f"{prefix}/sections/{sid}.json", meta)
+    return {
+        "reviewed": len(results),
+        "contradictions": len(contradictions),
+        "ranges_fixed": sum(r["review"]["ranges_fixed"] for r in results),
+        "issues": sum(r["review"]["issues"] for r in results),
+        "edits_applied": sum(r["review"]["edits_applied"] for r in results),
+    }
 
 
 def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
@@ -178,6 +296,17 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
         "Pour régénérer une section après relecture : "
         f"`docker compose run --rm cli regenerate --run-id {run_id} --section <identifiant> --feedback \"…\"`.",
     ]
+    reviewed = [m["review"] for m in metas if "review" in m]
+    if reviewed:
+        checked = sum(r["citations_checked"] for r in reviewed)
+        doubtful = sum(r["verdicts"].get("partiel", 0) + r["verdicts"].get("non", 0) for r in reviewed)
+        annex += [
+            "",
+            f"Relecture automatique : {checked} citations confrontées au code, {doubtful} jugées imprécises "
+            f"ou non étayées, {sum(r.get('ranges_fixed', 0) for r in reviewed)} plages de lignes ajustées, "
+            f"{sum(r['edits_applied'] for r in reviewed)} passages corrigés. "
+            "Les citations n'ont pas été recontrôlées après correction.",
+        ]
     if problems:
         annex += ["", "### Points à corriger", *problems]
     parts.append("\n".join(annex))
@@ -203,6 +332,34 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
             "output_tokens": sum(int(m["usage"].get("outputTokens", 0)) for m in metas),
         },
     }
+    reviews = [m["review"] for m in metas if "review" in m]
+    if reviews:
+        coherence = storage.get_json(f"{prefix}/review.json") if storage.exists(f"{prefix}/review.json") else {}
+        report["review"] = {
+            "citations_checked": sum(r["citations_checked"] for r in reviews),
+            "verdicts": {
+                v: sum(r["verdicts"].get(v, 0) for r in reviews) for v in ("oui", "partiel", "non", "inconnu")
+            },
+            "contradictions": len(coherence.get("contradictions", [])),
+            "ranges_fixed": sum(r.get("ranges_fixed", 0) for r in reviews),
+            "issues": sum(r["issues"] for r in reviews),
+            "edits_applied": sum(r["edits_applied"] for r in reviews),
+            "edits_rejected": sum(r["edits_rejected"] for r in reviews),
+            "tool_calls": sum(r["tool_calls"] for r in reviews),
+            "model": settings.llm_model_review,
+            "verify_input_tokens": sum(r["verify_usage"].get("inputTokens", 0) for r in reviews),
+            "verify_output_tokens": sum(r["verify_usage"].get("outputTokens", 0) for r in reviews),
+            "coherence_input_tokens": coherence.get("usage", {}).get("inputTokens", 0),
+            "coherence_output_tokens": coherence.get("usage", {}).get("outputTokens", 0),
+            "input_tokens": sum(int(r["usage"].get("inputTokens", 0)) for r in reviews),
+            "cache_read_tokens": sum(int(r["usage"].get("cacheReadInputTokens", 0)) for r in reviews),
+            "cache_write_tokens": sum(int(r["usage"].get("cacheWriteInputTokens", 0)) for r in reviews),
+            "output_tokens": sum(int(r["usage"].get("outputTokens", 0)) for r in reviews),
+        }
+    context = plan_data.get("context") or {}
+    if context.get("mode") == "index" and storage.exists(f"{context['index_prefix']}/manifest.json"):
+        report["index"] = storage.get_json(f"{context['index_prefix']}/manifest.json")
+        report["index"]["reused"] = report["index"].get("built_by_run") != run_id
     storage.put_json(f"{prefix}/report.json", report)
     return report
 
@@ -214,3 +371,45 @@ def fetch_outputs(storage: Storage, run_id: str, out_dir: Path) -> Path:
     (target / "spec.md").write_text(storage.get_text(f"{prefix}/spec.md"), encoding="utf-8")
     (target / "report.json").write_text(storage.get_text(f"{prefix}/report.json"), encoding="utf-8")
     return target / "spec.md"
+
+
+def build_index(settings: Settings, storage: Storage, run_id: str) -> dict:
+    """Construit la carte du dépôt si ce contenu n'en a pas déjà une."""
+    plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
+    context = plan_data["context"]
+    if context["mode"] != "index":
+        return {"indexed": False, "reused": False}
+    ipfx = context["index_prefix"]
+    if storage.exists(f"{ipfx}/manifest.json"):
+        return {"indexed": False, "reused": True}
+    repo = plan_data["source"]["repo"]
+    explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
+    entries = index_mod.scan_repo(explorer)
+
+    # Rôles déjà écrits pour d'autres versions du dépôt : un fichier inchangé n'est pas redécrit.
+    roles_key = index_mod.roles_key(repo)
+    known_roles = storage.get_json(roles_key) if storage.exists(roles_key) else {}
+    described = index_mod.describe_files(settings, entries, known_roles)
+    storage.put_json(roles_key, known_roles)
+
+    for entry in entries:
+        entry.pop("head", None)
+    storage.put_json(f"{ipfx}/catalog.json", entries)
+    overview, overview_usage = index_mod.build_overview(settings, repo, entries)
+    storage.put_text(f"{ipfx}/overview.md", overview)
+    manifest = {
+        "index_prefix": ipfx,
+        "built_by_run": run_id,
+        "files": len(entries),
+        "symbols": sum(len(entry["symbols"]) for entry in entries),
+        "roles_described": described["described"],
+        "roles_reused": described["reused"],
+        "model": settings.llm_model_index,
+        "calls": described["calls"],
+        "input_tokens": described["usage"]["inputTokens"],
+        "output_tokens": described["usage"]["outputTokens"],
+        "overview_input_tokens": overview_usage["inputTokens"],
+        "overview_output_tokens": overview_usage["outputTokens"],
+    }
+    storage.put_json(f"{ipfx}/manifest.json", manifest)  # écrit en dernier : marque l'index complet
+    return {"indexed": True, "reused": False, **manifest}

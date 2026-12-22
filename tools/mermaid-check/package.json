@@ -1,0 +1,10 @@
+{
+  "name": "mermaid-check",
+  "private": true,
+  "type": "module",
+  "description": "Vérifie la syntaxe de diagrammes Mermaid avec le vrai analyseur, sans navigateur.",
+  "dependencies": {
+    "jsdom": "31.3.0",
+    "mermaid": "13.0.0"
+  }
+}
