@@ -20,6 +20,7 @@ from spec_api.application.users import UserUseCases
 from spec_api.domain.errors import DomainError
 from spec_api.infrastructure.observability import RequestContextMiddleware, configure_logging
 from spec_api.infrastructure.settings import Settings
+from spec_api.infrastructure.tracing import configure_tracing
 from spec_api.ioc import production_providers
 from spec_api.presentation.errors import install_error_handlers
 from spec_api.presentation.middleware import SecurityMiddleware
@@ -77,6 +78,9 @@ def create_app(settings: Settings | None = None, providers: list[Provider] | Non
         await bootstrap(container, settings)
         yield
         await container.close()
+        provider = getattr(app.state, "tracer_provider", None)
+        if provider is not None:
+            provider.shutdown()  # envoie les spans encore en attente
 
     app = FastAPI(
         title="Spec Agent API",
@@ -116,6 +120,9 @@ def create_app(settings: Settings | None = None, providers: list[Provider] | Non
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     setup_dishka(container, app)
+    provider = configure_tracing(app)
+    if provider is not None:
+        app.state.tracer_provider = provider
     return app
 
 

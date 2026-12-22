@@ -136,6 +136,7 @@ async def test_progress_follows_workflow_and_artifacts(client: Client, fakes: Fa
         "traces": 3,
         "total_cost_usd": 0.42,
         "url": f"http://langfuse.test/sessions/{run['id']}",
+        "trace_url": f"http://langfuse.test/traces/{run['id']}",
     }
 
 

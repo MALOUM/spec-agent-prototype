@@ -196,6 +196,7 @@ export interface TraceSummary {
   traces: number;
   total_cost_usd: number;
   url: string;
+  trace_url: string;
 }
 
 export interface PromptSummary {

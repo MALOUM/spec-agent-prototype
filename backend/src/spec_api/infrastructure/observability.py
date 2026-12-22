@@ -12,6 +12,8 @@ import structlog
 from prometheus_client import Counter, Histogram
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .tracing import add_trace_ids
+
 REQUESTS = Counter("spec_api_http_requests_total", "Requêtes HTTP", ["method", "route", "status"])
 DURATION = Histogram("spec_api_http_request_duration_seconds", "Durée des requêtes HTTP", ["method", "route"])
 RUNS_CREATED = Counter("spec_api_runs_created_total", "Runs lancés", ["source"])
@@ -25,6 +27,7 @@ def configure_logging(level: str) -> None:
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
+            add_trace_ids,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
             structlog.processors.StackInfoRenderer(),

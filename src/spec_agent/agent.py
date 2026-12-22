@@ -11,7 +11,8 @@ from strands.models.litellm import LiteLLMModel
 from strands.models.model import CacheConfig
 from strands.types.exceptions import MaxTokensReachedException
 
-from . import prompts, runctx
+from . import prompts, runctx, tracing
+from .tracing import observe
 from .config import Settings
 from .index import render_symbols
 from .repo import RepoExplorer
@@ -119,6 +120,8 @@ def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
 
 def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None) -> list:
     @tool
+    @tracing.bound
+    @observe(as_type="tool", capture_output=False)
     def list_dir(path: str = ".", depth: int = 2) -> str:
         """Liste l'arborescence d'un dossier du dépôt.
 
@@ -129,6 +132,10 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return _safe(lambda: explorer.list_dir(path, depth))
 
     @tool
+
+    @tracing.bound
+
+    @observe(as_type="tool", capture_output=False)
     def read_file(path: str, start_line: int = 1, end_line: int = 0) -> str:
         """Lit un fichier texte du dépôt, avec les numéros de ligne (400 lignes au plus par appel).
 
@@ -140,6 +147,10 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return _safe(lambda: explorer.read_file(path, start_line, end_line or None))
 
     @tool
+
+    @tracing.bound
+
+    @observe(as_type="tool", capture_output=False)
     def read_files(requests: list[dict]) -> str:
         """Lit plusieurs passages en un seul appel. À préférer à plusieurs read_file successifs.
 
@@ -158,6 +169,10 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return "\n\n".join(parts) or "Aucune requête."
 
     @tool
+
+    @tracing.bound
+
+    @observe(as_type="tool", capture_output=False)
     def find_files(glob: str) -> str:
         """Cherche des fichiers par motif glob, par exemple "*.py" ou "src/*/models/*.ts".
 
@@ -167,6 +182,10 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return _safe(lambda: explorer.find_files(glob))
 
     @tool
+
+    @tracing.bound
+
+    @observe(as_type="tool", capture_output=False)
     def search_code(pattern: str, glob: str = "") -> str:
         """Cherche une expression régulière (insensible à la casse) dans les fichiers texte du dépôt.
 
@@ -181,6 +200,10 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         by_path = {entry["path"]: entry for entry in index_entries}
 
         @tool
+
+        @tracing.bound
+
+        @observe(as_type="tool", capture_output=False)
         def file_symbols(paths: list[str]) -> str:
             """Liste tous les symboles de fichiers du dépôt (classes, fonctions, titres) avec leurs lignes.
 
@@ -300,6 +323,7 @@ def agent_usage(agent: Agent) -> tuple[dict, int]:
     return usage, tool_calls
 
 
+@observe(name="agent de rédaction", as_type="agent", capture_input=False, capture_output=False)
 def write_section(
     settings: Settings,
     explorer: RepoExplorer,
@@ -345,11 +369,15 @@ def write_section(
         code_only=code_only,
         index_entries=index_entries,
     )
+    tracing.annotate(
+        input={"title": title, "instructions": instructions, "feedback": feedback},
+        metadata={"context_mode": context_mode, "language": language},
+    )
     text, continuations = run_with_continuation(agent, prompt)
     usage, tool_calls = agent_usage(agent)
-    return SectionDraft(
-        markdown=clean_section(text, title), usage=usage, tool_calls=tool_calls, continuations=continuations
-    )
+    markdown = clean_section(text, title)
+    tracing.annotate(output=markdown, metadata={"tool_calls": tool_calls, "continuations": continuations, **usage})
+    return SectionDraft(markdown=markdown, usage=usage, tool_calls=tool_calls, continuations=continuations)
 
 
 def clean_section(markdown: str, title: str) -> str:

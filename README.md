@@ -86,7 +86,11 @@ Le worker n'appelle que trois alias, `spec-writer`, `spec-indexer` et `spec-revi
 
 ### Observabilité
 
-- **Langfuse** : LiteLLM y journalise chaque appel. Les appels d'un run sont regroupés dans une session portant l'identifiant du run, avec une trace par section (`rédaction · <section>`, `relecture`, `correction · …`, `régénération · …`) et les versions de prompts employées. L'onglet Rapport d'un run y renvoie.
+- **Tracing dans le code (worker)** : `src/spec_agent/tracing.py` initialise le SDK Langfuse, qui repose sur OpenTelemetry. Les fonctions portent le décorateur `@observe` : agent de rédaction et agent de correction (`agent`), outils de lecture du dépôt (`tool`), contrôle des citations et cohérence entre sections (`evaluator`), analyse Mermaid (`guardrail`), pack Repomix et carte du dépôt (`span`). Chaque tâche Hatchet ouvre l'observation racine de son étape.
+- **Une trace par run** : toutes les étapes d'un run tombent dans la même trace Langfuse, dont l'identifiant est dérivé du `run_id`, et dans la session du run. Une régénération a sa propre trace dans cette session. L'onglet Rapport d'un run ouvre directement sa trace.
+- **Appels au modèle** : ils sont journalisés par LiteLLM, qui connaît le coût réel, et rattachés à l'observation en cours (`existing_trace_id`, `parent_observation_id`). On lit donc dans l'ordre : étape, agent, outils et générations.
+- **Données capturées** : aucune entrée ni sortie n'est relevée automatiquement, car les fonctions reçoivent la configuration et de gros volumes de code. Chaque observation choisit ce qu'elle expose (titre et consignes d'une section, arguments d'un outil, verdicts).
+- **Autres réglages** : `TRACE_STRANDS_SPANS=true` ajoute les spans OpenTelemetry natifs de Strands (ils répètent alors outils et générations). `OTEL_EXPORTER_OTLP_ENDPOINT` double les spans du worker vers un autre collecteur et active le tracing OpenTelemetry de l'API (requêtes HTTP et appels sortants ; les journaux portent alors `trace_id`). Sans clés Langfuse, le tracing du worker est coupé.
 - **API** : journaux JSON avec identifiant de requête (repris par nginx et renvoyé dans `X-Request-ID`), métriques Prometheus sur `/metrics` (accessible dans le réseau Docker seulement), sondes `/healthz` et `/readyz`.
 - **Hatchet** : détail des étapes et des reprises.
 
@@ -324,7 +328,8 @@ cd frontend && npm ci && npm run lint && npm test && npm run build      # fronte
 | `src/spec_agent/citations.py` | Vérification des citations et des blocs Mermaid |
 | `src/spec_agent/template.py` | Découpage du template |
 | `src/spec_agent/prompts.py` | Prompts par défaut, lecture et publication dans Langfuse |
-| `src/spec_agent/runctx.py` | Contexte d'un run transmis aux traces |
+| `src/spec_agent/tracing.py` | Tracing : client Langfuse, trace par run, lien avec les appels journalisés par LiteLLM |
+| `src/spec_agent/runctx.py` | Contexte d'un run (prompts figés, métadonnées des appels) |
 | `mock_llm/server.py` | Faux modèle pour les tests de câblage |
 | `backend/` | API FastAPI (voir « Application web ») |
 | `frontend/` | Application React (Vite, Tailwind) et configuration nginx |

@@ -76,7 +76,10 @@ def sub_step(step: str, section_id: str = "") -> Iterator[RunContext]:
 
 
 def carry(func: Callable[[T], R]) -> Callable[[T], R]:
-    """Rend `func` utilisable dans un pool de fils : elle y retrouve le contexte de l'appelant."""
+    """Rend `func` utilisable dans un pool de fils : elle y retrouve le contexte de l'appelant,
+    y compris l'observation de tracing en cours."""
+    from . import tracing
+
     context = current()
 
     def wrapper(item: T) -> R:
@@ -86,7 +89,7 @@ def carry(func: Callable[[T], R]) -> Callable[[T], R]:
         finally:
             _current.reset(token)
 
-    return wrapper
+    return tracing.carry_context(wrapper)
 
 
 def llm_metadata(generation: str) -> dict:
@@ -103,6 +106,19 @@ def llm_metadata(generation: str) -> dict:
         for prompt_name, item in context.prompts.items()
         if item.get("version") is not None
     }
+    from . import tracing
+
+    ids = tracing.current_ids()
+    if ids:
+        # Tracing actif dans le code : l'appel devient une génération sous l'observation en
+        # cours, dans la trace du run. Le proxy ne touche pas aux champs de la trace.
+        return {
+            "existing_trace_id": ids[0],
+            "parent_observation_id": ids[1],
+            "session_id": context.run_id,
+            "generation_name": generation,
+            "tags": ["spec-agent", context.step],
+        }
     return {
         "session_id": context.run_id,
         "trace_id": context.trace_id,

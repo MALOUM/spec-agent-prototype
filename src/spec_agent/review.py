@@ -24,11 +24,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import agent as agent_mod
-from . import prompts, runctx
+from . import prompts, runctx, tracing
 from .citations import CITATION_RE, MERMAID_RE, find_citations
 from .config import Settings
 from .index import _complete, add_usage, parse_json
 from .repo import RepoExplorer
+from .tracing import observe
 
 VERIFY_BATCH = 8
 VERIFY_WORKERS = 6
@@ -137,6 +138,7 @@ def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], di
     return results, usage
 
 
+@observe(name="contrôle des citations", as_type="evaluator", capture_input=False, capture_output=False)
 def verify_citations(settings: Settings, explorer: RepoExplorer, markdown: str) -> tuple[list[dict], dict]:
     """Confronte chaque citation valide aux lignes citées. Renvoie un verdict par citation."""
     claims = []
@@ -152,6 +154,10 @@ def verify_citations(settings: Settings, explorer: RepoExplorer, markdown: str) 
             for batch_results, counts in pool.map(runctx.carry(lambda b: _verify_batch(settings, b)), batches):
                 results += batch_results
                 add_usage(usage, counts)
+    verdicts: dict[str, int] = {}
+    for item in results:
+        verdicts[str(item.get("verdict", ""))] = verdicts.get(str(item.get("verdict", "")), 0) + 1
+    tracing.annotate(input={"citations": len(claims)}, output=verdicts)
     return results, usage
 
 
@@ -180,6 +186,7 @@ def fix_line_ranges(markdown: str, verdicts: list[dict]) -> tuple[str, int]:
 # -- cohérence ------------------------------------------------------------------
 
 
+@observe(name="cohérence entre sections", as_type="evaluator", capture_input=False, capture_output=False)
 def find_contradictions(settings: Settings, sections: list[dict]) -> tuple[list[dict], dict]:
     """`sections` : liste de {"id", "title", "markdown"}. Renvoie les contradictions relevées."""
     body = "\n\n".join(
@@ -216,6 +223,7 @@ def mermaid_script() -> Path | None:
     return script if script.is_file() and shutil.which("node") else None
 
 
+@observe(name="analyse Mermaid", as_type="guardrail", capture_input=False, capture_output=False)
 def mermaid_errors(markdown: str) -> list[str] | None:
     """Erreurs de syntaxe des diagrammes, par le vrai analyseur Mermaid. None s'il est absent."""
     blocks = MERMAID_RE.findall(markdown)
@@ -294,6 +302,7 @@ def apply_edits(markdown: str, edits: list) -> tuple[str, int, int]:
     return markdown, applied, rejected
 
 
+@observe(name="agent de correction", as_type="agent", capture_input=False, capture_output=False)
 def correct_section(
     settings: Settings, explorer: RepoExplorer, common: dict, title: str, markdown: str, issues: list[str]
 ) -> dict:

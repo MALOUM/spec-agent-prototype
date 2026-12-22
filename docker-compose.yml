@@ -23,6 +23,10 @@ x-app-env: &app-env
   LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-16000}
   # Traces : chaque appel porte le run (session), la tâche (trace) et des étiquettes.
   LLM_TRACE_METADATA: "true"
+  # Facultatif : double les spans du worker vers un collecteur OpenTelemetry (en plus de Langfuse).
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+  TRACE_STRANDS_SPANS: ${TRACE_STRANDS_SPANS:-false}
   PROMPT_CACHE_STRATEGY: ${PROMPT_CACHE_STRATEGY:-}
   # Prompts gérés dans Langfuse (repli sur les textes du code si Langfuse ne répond pas).
   LANGFUSE_HOST: http://langfuse-web:3000
@@ -298,6 +302,9 @@ services:
       # true dès que l'application est servie en HTTPS.
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+      # Facultatif : tracing OpenTelemetry de l'API vers un collecteur OTLP/HTTP.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
       HATCHET_CLIENT_TOKEN_FILE: /shared/hatchet-token

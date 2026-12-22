@@ -26,6 +26,7 @@ from . import prompts, runctx
 from .config import Settings
 from .repo import RepoExplorer
 from .template import slugify
+from .tracing import observe
 
 SKIP_SUFFIXES = (".lock", ".svg", ".min.js", ".min.css", ".map", ".snap", ".ipynb")
 MAX_FILE_BYTES = 400_000
@@ -231,6 +232,7 @@ def scan_file(explorer: RepoExplorer, path: str) -> tuple[dict, set[str]]:
     return entry, idents
 
 
+@observe(name="carte tree-sitter", capture_input=False, capture_output=False)
 def scan_repo(explorer: RepoExplorer) -> list[dict]:
     """Carte brute du dépôt : symboles, liens entre fichiers et rang, sans appel à un modèle."""
     entries: list[dict] = []
@@ -358,6 +360,7 @@ def _roles_call(settings: Settings, batch: list[dict]) -> tuple[dict[str, str], 
     return roles, usage
 
 
+@observe(name="rôles des fichiers", capture_input=False, capture_output=False)
 def describe_files(settings: Settings, entries: list[dict], known_roles: dict[str, str]) -> dict:
     """Donne un rôle à chaque fichier. `known_roles` (empreinte -> rôle) évite de refaire l'inchangé.
 
@@ -397,6 +400,7 @@ def describe_files(settings: Settings, entries: list[dict], known_roles: dict[st
     return {"usage": usage, "calls": calls, "described": len(todo), "reused": reused}
 
 
+@observe(name="vue d'ensemble du dépôt", capture_input=False, capture_output=False)
 def build_overview(settings: Settings, repo: str, entries: list[dict]) -> tuple[str, dict]:
     system = prompts.render(prompts.INDEX_OVERVIEW, language=settings.language)
     catalog = render_catalog(entries, max_chars=90_000)

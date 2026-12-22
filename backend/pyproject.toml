@@ -19,6 +19,11 @@ dependencies = [
     "structlog>=24.4",
     "prometheus-client>=0.21",
     "python-multipart>=0.0.18",
+    # Tracing OpenTelemetry (actif si OTEL_EXPORTER_OTLP_ENDPOINT est défini).
+    "opentelemetry-sdk>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+    "opentelemetry-instrumentation-fastapi>=0.51b0",
+    "opentelemetry-instrumentation-httpx>=0.51b0",
 ]
 
 [project.optional-dependencies]

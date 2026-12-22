@@ -311,13 +311,18 @@ class TraceSummaryOut(BaseModel):
     traces: int = 0
     total_cost_usd: float = 0
     url: str = ""
+    trace_url: str = ""
 
     @classmethod
     def of(cls, summary: TraceSummary | None) -> TraceSummaryOut:
         if summary is None:
             return cls(enabled=False)
         return cls(
-            enabled=True, traces=summary.traces, total_cost_usd=summary.total_cost_usd, url=summary.url
+            enabled=True,
+            traces=summary.traces,
+            total_cost_usd=summary.total_cost_usd,
+            url=summary.url,
+            trace_url=summary.trace_url,
         )
 
 

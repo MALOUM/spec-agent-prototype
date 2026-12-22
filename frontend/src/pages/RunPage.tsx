@@ -481,7 +481,7 @@ function Report({ detail }: { detail: RunDetail }) {
           <CardHeader
             icon={<Activity className="size-5" aria-hidden />}
             title="Traces et coût"
-            description="Chaque appel au modèle passe par LiteLLM et est tracé dans Langfuse."
+            description="Étapes, agents, outils et appels au modèle du run sont tracés dans Langfuse."
           />
           <div className="p-5">
             {traces.isPending ? (
@@ -502,11 +502,12 @@ function Report({ detail }: { detail: RunDetail }) {
                     <dd className="mt-1 text-2xl font-semibold tabular-nums">{formatCost(traces.data.total_cost_usd)}</dd>
                   </div>
                 </dl>
-                {traces.data.url && (
-                  <p className="mt-4 text-sm">
-                    <ExternalLink href={traces.data.url}>Ouvrir la session dans Langfuse</ExternalLink>
-                  </p>
-                )}
+                <p className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-sm">
+                  {traces.data.trace_url && (
+                    <ExternalLink href={traces.data.trace_url}>Ouvrir la trace du run</ExternalLink>
+                  )}
+                  {traces.data.url && <ExternalLink href={traces.data.url}>Ouvrir la session dans Langfuse</ExternalLink>}
+                </p>
               </>
             )}
             {totals && (

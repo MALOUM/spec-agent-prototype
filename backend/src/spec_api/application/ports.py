@@ -186,6 +186,8 @@ class TraceSummary:
     traces: int
     total_cost_usd: float
     url: str
+    # Lien direct vers la trace du run (toutes ses étapes) ; `url` pointe sur la session.
+    trace_url: str = ""
 
 
 class TraceStore(Protocol):

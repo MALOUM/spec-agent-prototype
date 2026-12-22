@@ -157,7 +157,12 @@ class FakeLangfuse:
         return f"http://langfuse.test/prompts/{name}"
 
     async def run_summary(self, run_id: str) -> TraceSummary | None:
-        return TraceSummary(traces=3, total_cost_usd=0.42, url=f"http://langfuse.test/sessions/{run_id}")
+        return TraceSummary(
+            traces=3,
+            total_cost_usd=0.42,
+            url=f"http://langfuse.test/sessions/{run_id}",
+            trace_url=f"http://langfuse.test/traces/{run_id}",
+        )
 
 
 class FakeProbe:

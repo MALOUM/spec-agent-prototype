@@ -15,6 +15,7 @@ import httpx
 from spec_api.application.ports import TraceSummary
 from spec_api.domain.errors import NotFoundError, UpstreamError
 from spec_api.domain.prompts import APP_TAG, PromptSummary, PromptVersion
+from spec_api.infrastructure.tracing import run_trace_id
 
 PRODUCTION = "production"
 
@@ -130,10 +131,16 @@ class LangfuseClient:
         except (UpstreamError, NotFoundError):
             return None
         traces = data.get("data") or []
-        total = int((data.get("meta") or {}).get("totalItems") or len(traces))
+        meta = data.get("meta") or {}
+        # Tant que Langfuse n'a pas fusionné ses écritures, `totalItems` compte plusieurs fois une
+        # même trace : sur une seule page, le nombre de traces reçues fait foi.
+        total = len(traces) if int(meta.get("totalPages") or 1) <= 1 else int(meta.get("totalItems") or 0)
         cost = sum(float(trace.get("totalCost") or 0) for trace in traces)
         url = f"{self._public_url}/project/{self._project_id}/sessions/{quote(run_id, safe='')}"
-        return TraceSummary(traces=total, total_cost_usd=round(cost, 6), url=url)
+        trace_url = ""
+        if any(trace.get("id") == run_trace_id(run_id) for trace in traces):
+            trace_url = f"{self._public_url}/project/{self._project_id}/traces/{run_trace_id(run_id)}"
+        return TraceSummary(traces=total, total_cost_usd=round(cost, 6), url=url, trace_url=trace_url)
 
     async def ping(self) -> str:
         data = await self._request("GET", "/api/public/health")
