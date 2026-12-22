@@ -19,6 +19,8 @@ dependencies = [
     "structlog>=24.4",
     "prometheus-client>=0.21",
     "python-multipart>=0.0.18",
+    # Fil d'activité en direct des runs (flux Redis écrit par le worker).
+    "redis>=5",
     # Tracing OpenTelemetry (actif si OTEL_EXPORTER_OTLP_ENDPOINT est défini).
     "opentelemetry-sdk>=1.30",
     "opentelemetry-exporter-otlp-proto-http>=1.30",
@@ -27,7 +29,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "aiosqlite>=0.20", "ruff>=0.8", "mypy>=1.13"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "aiosqlite>=0.20", "fakeredis>=2.26", "ruff>=0.8", "mypy>=1.13"]
 
 [project.scripts]
 spec-api = "spec_api.main:run"

@@ -1,6 +1,8 @@
 name: spec-agent
 
 x-app-env: &app-env
+  # Fil d'activité en direct (texte qui s'écrit, actions de l'agent) : flux Redis lu par l'API.
+  EVENTS_REDIS_URL: ${EVENTS_REDIS_URL:-redis://:spec-agent-redis@redis:6379/1}
   # Hatchet (auto-hébergé, sans TLS en local)
   HATCHET_CLIENT_TOKEN_FILE: /shared/hatchet-token
   HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
@@ -294,6 +296,8 @@ services:
         condition: service_completed_successfully
       s3-init:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql+asyncpg://specagent:specagent@postgres:5432/specagent
       # Premier compte administrateur, créé si la base n'en contient aucun. À changer dans .env.
@@ -302,6 +306,8 @@ services:
       # true dès que l'application est servie en HTTPS.
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+      # Fil d'activité en direct publié par le worker.
+      EVENTS_REDIS_URL: ${EVENTS_REDIS_URL:-redis://:spec-agent-redis@redis:6379/1}
       # Facultatif : tracing OpenTelemetry de l'API vers un collecteur OTLP/HTTP.
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
@@ -358,6 +364,8 @@ services:
         condition: service_completed_successfully
       litellm:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment: *app-env
     volumes:
       - shared:/shared:ro
@@ -384,6 +392,9 @@ services:
     image: python:3.12-slim
     profiles: ["mock"]
     command: ["python", "/srv/server.py"]
+    environment:
+      # Pause entre deux morceaux de texte simulé (0 : réponse immédiate).
+      MOCK_STREAM_DELAY_MS: ${MOCK_STREAM_DELAY_MS:-40}
     volumes:
       - ./mock_llm/server.py:/srv/server.py:ro
 

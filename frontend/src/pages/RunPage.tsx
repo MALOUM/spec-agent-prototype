@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
+import { LiveActivity, ScopeStream } from "../components/LiveActivity";
 import { Markdown } from "../components/Markdown";
 import { SourcePanel } from "../components/SourcePanel";
 import { isActive, RunStatusBadge, STEP_LABELS, StepIcon } from "../components/status";
@@ -37,6 +38,8 @@ import {
   Tabs,
   Textarea,
 } from "../components/ui";
+import { useActivity } from "../hooks/useActivity";
+import type { ActivityState } from "../lib/activity";
 import { api, ApiError } from "../lib/api";
 import type { Citation } from "../lib/citations";
 import { cn } from "../lib/cn";
@@ -53,11 +56,13 @@ const CONTEXT_MODES: Record<string, string> = {
 
 // -- suivi ------------------------------------------------------------------------
 
-function Progress({ detail }: { detail: RunDetail }) {
+function Progress({ detail, activity, live }: { detail: RunDetail; activity: ActivityState; live: boolean }) {
   const { run, steps, sections } = detail;
   const written = sections.filter((section) => section.written).length;
   return (
-    <div className="grid gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+    <div className="space-y-5">
+      <LiveActivity activity={activity} sections={sections} active={live} />
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       <Card>
         <CardHeader title="Étapes" description="L'orchestrateur enchaîne six étapes ; l'écran se met à jour seul." />
         <ol className="p-5">
@@ -161,6 +166,7 @@ function Progress({ detail }: { detail: RunDetail }) {
             </ul>
           </Card>
         )}
+      </div>
       </div>
     </div>
   );
@@ -338,7 +344,15 @@ function HistoryDialog({ runId, section, onClose }: { runId: string; section: Se
   );
 }
 
-function SpecView({ detail, regenerating }: { detail: RunDetail; regenerating: Map<string, Regeneration> }) {
+function SpecView({
+  detail,
+  regenerating,
+  activity,
+}: {
+  detail: RunDetail;
+  regenerating: Map<string, Regeneration>;
+  activity: ActivityState;
+}) {
   const runId = detail.run.id;
   const editable = detail.run.status === "completed";
   const query = useQuery({ queryKey: ["sections", runId], queryFn: () => api.sections(runId) });
@@ -383,6 +397,8 @@ function SpecView({ detail, regenerating }: { detail: RunDetail; regenerating: M
       <div className="min-w-0 space-y-5">
         {sections.map((section) => {
           const pending = regenerating.get(section.id);
+          const scope = activity.scopes[section.id];
+          const liveScope = pending && scope?.regeneration && scope.state === "running" ? scope : null;
           return (
             <Card key={section.id} className="scroll-mt-6 overflow-hidden">
               <div id={`section-${section.id}`} className="scroll-mt-6" />
@@ -414,8 +430,11 @@ function SpecView({ detail, regenerating }: { detail: RunDetail; regenerating: M
                   )}
                 </div>
               </header>
-              <div className={cn("px-5 py-5 transition-opacity sm:px-7", pending && "opacity-50")}>
-                {section.markdown.trim() ? (
+              <div className={cn("px-5 py-5 transition-opacity sm:px-7", pending && !liveScope && "opacity-50")}>
+                {liveScope ? (
+                  // Réécriture en cours : le nouveau texte s'affiche pendant que l'agent l'écrit.
+                  <ScopeStream scope={liveScope} compact />
+                ) : section.markdown.trim() ? (
                   <Markdown markdown={section.markdown} onCitation={setCitation} />
                 ) : (
                   <p className="text-sm text-muted">Section vide.</p>
@@ -606,6 +625,11 @@ function Report({ detail }: { detail: RunDetail }) {
 
 export function RunPage() {
   const { runId = "" } = useParams();
+  // Remonté à chaque changement de run : le fil d'activité repart de zéro.
+  return <RunView key={runId} runId={runId} />;
+}
+
+function RunView({ runId }: { runId: string }) {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const toast = useToast();
@@ -622,6 +646,10 @@ export function RunPage() {
     },
   });
   const detail = query.data;
+  const live = Boolean(
+    detail && (isActive(detail.run.status) || detail.regenerations.some((item) => isActive(item.status))),
+  );
+  const activity = useActivity(detail ? runId : "", live);
 
   const regenerating = useMemo(() => {
     const map = new Map<string, Regeneration>();
@@ -771,8 +799,8 @@ export function RunPage() {
         />
       </div>
 
-      {tab === "suivi" && <Progress detail={detail} />}
-      {tab === "spec" && <SpecView detail={detail} regenerating={regenerating} />}
+      {tab === "suivi" && <Progress detail={detail} activity={activity} live={active} />}
+      {tab === "spec" && <SpecView detail={detail} regenerating={regenerating} activity={activity} />}
       {tab === "rapport" && <Report detail={detail} />}
 
       <Dialog

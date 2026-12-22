@@ -12,7 +12,7 @@ from . import index as index_mod
 from . import prompts as prompts_mod
 from . import repopack
 from . import review as review_mod
-from . import runctx
+from . import live, runctx
 from .citations import check_section, repair_paths
 from .config import Settings
 from .repo import RepoExplorer, download_github_zip, extract_zip
@@ -34,6 +34,8 @@ def ingest(settings: Settings, storage: Storage, run_id: str, repo: str, ref: st
         storage.upload_file(zip_key, local)
         meta = {**info, "zip_key": zip_key}
     storage.put_json(f"{prefix}/source.json", meta)
+    commit = f" (commit {meta['commit_sha'][:8]})" if meta.get("commit_sha") else ""
+    live.emit("status", run_id=run_id, scope=live.PREP, message=f"Dépôt {meta['repo']} archivé{commit}", state="done")
     return meta
 
 
@@ -77,6 +79,22 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
         "prompts": prompts_mod.store(settings).resolve_all(),
     }
     storage.put_json(f"{prefix}/plan.json", data)
+    modes = {
+        "full": "le dépôt entier tient dans le contexte",
+        "index": "dépôt volumineux, une carte va être dressée",
+        "map": "carte compressée du dépôt",
+        "tools": "lecture du code à la demande",
+    }
+    live.emit(
+        "status",
+        run_id=run_id,
+        scope=live.PREP,
+        state="done",
+        message=(
+            f"Plan : {len(data['sections'])} sections, {data['overview']['file_count']} fichiers lus, "
+            f"{modes.get(context['mode'], context['mode'])}"
+        ),
+    )
     return data
 
 
@@ -204,10 +222,19 @@ def _review_run(settings: Settings, storage: Storage, run_id: str, plan_data: di
 
         def verify(section: dict) -> tuple[list[dict], dict]:
             with runctx.sub_step("relecture", section["id"]):
-                return review_mod.verify_citations(settings, explorer, section["markdown"])
+                live.status(f"Contrôle des citations de « {section['title']} »", state="running", key=f"verify-{section['id']}")
+                verdicts, usage = review_mod.verify_citations(settings, explorer, section["markdown"])
+                wrong = sum(1 for item in verdicts if item["verdict"] in ("non", "partiel"))
+                live.status(
+                    f"Citations de « {section['title']} » : {len(verdicts)} contrôlées, {wrong} à reprendre",
+                    state="done",
+                    key=f"verify-{section['id']}",
+                )
+                return verdicts, usage
 
         verified = list(pool.map(runctx.carry(verify), todo))
         contradictions, coherence_usage = coherence.result()
+        live.status(f"Cohérence entre sections : {len(contradictions)} contradiction(s) relevée(s)", state="done")
     storage.put_json(f"{prefix}/review.json", {"contradictions": contradictions, "usage": coherence_usage})
 
     # 2. Correction ciblée, section par section.
@@ -239,8 +266,15 @@ def _review_run(settings: Settings, storage: Storage, run_id: str, plan_data: di
         }
         if issues:
             with runctx.sub_step("correction", section["id"]):
+                key = f"correct-{section['id']}"
+                live.status(f"Correction de « {section['title']} » : {len(issues)} point(s)", state="running", key=key)
                 result = review_mod.correct_section(
                     settings, explorer, common, section["title"], markdown, issues
+                )
+                live.status(
+                    f"« {section['title']} » corrigée : {result['edits_applied']} modification(s) appliquée(s)",
+                    state="done",
+                    key=key,
                 )
             markdown, _ = repair_paths(review_mod.strip_uncertain_duplicates(result.pop("markdown")), explorer)
             review.update(result)
@@ -384,6 +418,7 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
         report["index"] = storage.get_json(f"{context['index_prefix']}/manifest.json")
         report["index"]["reused"] = report["index"].get("built_by_run") != run_id
     storage.put_json(f"{prefix}/report.json", report)
+    live.emit("status", run_id=run_id, scope="end", message="Spécification assemblée", state="done")
     return report
 
 
@@ -414,12 +449,21 @@ def _build_index(settings: Settings, storage: Storage, run_id: str, plan_data: d
     repo = plan_data["source"]["repo"]
     explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
     entries = index_mod.scan_repo(explorer)
+    live.status(
+        f"Carte du dépôt : {len(entries)} fichiers, {sum(len(e['symbols']) for e in entries)} symboles", state="done"
+    )
+    live.status("Description du rôle de chaque fichier", state="running", key="roles")
 
     # Rôles déjà écrits pour d'autres versions du dépôt : un fichier inchangé n'est pas redécrit.
     roles_key = index_mod.roles_key(repo)
     known_roles = storage.get_json(roles_key) if storage.exists(roles_key) else {}
     described = index_mod.describe_files(settings, entries, known_roles)
     storage.put_json(roles_key, known_roles)
+    live.status(
+        f"Rôles : {described['described']} fichiers décrits, {described['reused']} repris d'une version précédente",
+        state="done",
+        key="roles",
+    )
 
     for entry in entries:
         entry.pop("head", None)

@@ -68,11 +68,23 @@ navigateur ──► frontend (nginx, :8080) ──/api──► api (FastAPI) �
 |---|---|
 | Spécifications | Liste des runs, état en direct |
 | Nouvelle spécification | Dépôt GitHub ou archive zip, template, langue |
-| Run | Suivi des six étapes, lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, historique avec comparaison, rapport, lien vers les traces |
+| Run | Suivi des six étapes, **activité en direct** (le texte de chaque section pendant qu'il s'écrit, les fichiers lus et les recherches de l'agent), lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, historique avec comparaison, rapport, lien vers les traces |
 | Templates | Création et modification, avec aperçu du découpage en sections pendant la saisie |
 | Prompts | Les six prompts de l'agent, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
 | Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
 | Comptes, Mon compte | Création des comptes par un administrateur, rôles, mots de passe |
+
+### Suivi en direct
+
+Pendant un run, l'écran de suivi montre ce que fait l'agent, à la manière d'une conversation avec un assistant : le texte de la section s'affiche au fil de l'écriture, et les actions (dossier parcouru, fichier lu, recherche) apparaissent dans des blocs repliables. Les sections étant rédigées en parallèle, une liste donne en une ligne l'action en cours de chacune ; le volet suit la plus récente tant qu'on n'en choisit pas une. La préparation et la relecture (contrôle des citations, cohérence, corrections) ont leur propre fil. Une section en cours de régénération se réécrit sous les yeux dans l'onglet Spécification.
+
+```
+worker ──XADD──► Redis (un flux par run) ──XREAD──► api ──Server-Sent Events──► navigateur (EventSource)
+```
+
+- `src/spec_agent/live.py` publie les événements : texte du modèle regroupé par petits paquets, début et fin de chaque appel d'outil (arguments et nombre de lignes, jamais le contenu des fichiers), étapes de préparation et de relecture. Une panne de Redis n'interrompt jamais un run.
+- `GET /api/v1/runs/{id}/activity` les sert en flux continu ; le navigateur se reconnecte seul et reprend après le dernier événement reçu (`Last-Event-ID`). Un run terminé rejoue son historique, conservé sept jours.
+- `EVENTS_REDIS_URL` vide : le suivi en direct est coupé, le reste de l'écran fonctionne comme avant.
 
 ### API (`backend/`)
 

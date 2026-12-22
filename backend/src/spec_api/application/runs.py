@@ -36,6 +36,7 @@ from spec_api.domain.templates import validate_template
 from spec_api.domain.users import User
 
 from .ports import (
+    ActivityFeed,
     ArtifactStore,
     Clock,
     RegenerationRepository,
@@ -153,11 +154,13 @@ class RunUseCases:
         store: ArtifactStore,
         archive: RepoArchive,
         traces: TraceStore,
+        activity: ActivityFeed,
         tokens: TokenService,
         clock: Clock,
         uow: UnitOfWork,
     ) -> None:
         self._runs = runs
+        self._activity = activity
         self._regenerations = regenerations
         self._templates = templates
         self._users = users
@@ -402,6 +405,11 @@ class RunUseCases:
             raise NotFoundError("Le dépôt de ce run n'est pas encore disponible.")
         return await self._archive.read_excerpt(str(source["zip_key"]), path, first, last)
 
+    async def activity_feed(self, run_id: str) -> ActivityFeed:
+        """Fil d'activité du run, après avoir vérifié que le run existe."""
+        await self._load(run_id)
+        return self._activity
+
     async def traces(self, run_id: str) -> TraceSummary | None:
         run = await self._load(run_id)
         return await self._traces.run_summary(run.id)
@@ -465,6 +473,7 @@ class RunUseCases:
         if not run.status.is_terminal:
             raise ConflictError("Annulez le run avant de le supprimer.")
         await self._store.delete_prefix(f"{run.prefix}/")
+        await self._activity.delete(run.id)
         await self._runs.delete(run.id)
         await self._uow.commit()
 

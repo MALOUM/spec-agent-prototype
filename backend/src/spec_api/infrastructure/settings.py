@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     hatchet_client_token_file: str = ""
     hatchet_api_url: str = Field(default="", validation_alias="HATCHET_CLIENT_SERVER_URL")
 
+    # Redis du fil d'activité en direct, écrit par le worker (vide : pas de suivi en direct).
+    events_redis_url: str = ""
+
     langfuse_host: str = ""
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""

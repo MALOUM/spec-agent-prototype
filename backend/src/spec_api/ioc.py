@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from spec_api.application.auth import AuthContext, AuthUseCases, SessionPolicy
 from spec_api.application.ports import (
+    ActivityFeed,
     ArtifactStore,
     Clock,
     HealthProbe,
@@ -40,6 +41,7 @@ from spec_api.application.runs import RunUseCases
 from spec_api.application.system import SystemUseCases
 from spec_api.application.templates import TemplateUseCases
 from spec_api.application.users import UserUseCases
+from spec_api.infrastructure.activity import RedisActivityFeed
 from spec_api.infrastructure.db.repositories import (
     SqlRegenerationRepository,
     SqlRunRepository,
@@ -160,6 +162,12 @@ class GatewayProvider(Provider):
     @provide
     def traces(self, langfuse: LangfuseClient) -> TraceStore:
         return langfuse
+
+    @provide
+    async def activity(self, settings: Settings) -> AsyncIterator[ActivityFeed]:
+        feed = RedisActivityFeed(settings.events_redis_url)
+        yield feed
+        await feed.close()
 
     @provide
     def models(self, http: httpx.AsyncClient, settings: Settings) -> ModelCatalog:

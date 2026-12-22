@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from strands import Agent, tool
@@ -11,7 +12,7 @@ from strands.models.litellm import LiteLLMModel
 from strands.models.model import CacheConfig
 from strands.types.exceptions import MaxTokensReachedException
 
-from . import prompts, runctx, tracing
+from . import live, prompts, runctx, tracing
 from .tracing import observe
 from .config import Settings
 from .index import render_symbols
@@ -121,6 +122,7 @@ def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
 def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None) -> list:
     @tool
     @tracing.bound
+    @live.tool_events
     @observe(as_type="tool", capture_output=False)
     def list_dir(path: str = ".", depth: int = 2) -> str:
         """Liste l'arborescence d'un dossier du dépôt.
@@ -134,6 +136,8 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
     @tool
 
     @tracing.bound
+
+    @live.tool_events
 
     @observe(as_type="tool", capture_output=False)
     def read_file(path: str, start_line: int = 1, end_line: int = 0) -> str:
@@ -149,6 +153,8 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
     @tool
 
     @tracing.bound
+
+    @live.tool_events
 
     @observe(as_type="tool", capture_output=False)
     def read_files(requests: list[dict]) -> str:
@@ -172,6 +178,8 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
 
     @tracing.bound
 
+    @live.tool_events
+
     @observe(as_type="tool", capture_output=False)
     def find_files(glob: str) -> str:
         """Cherche des fichiers par motif glob, par exemple "*.py" ou "src/*/models/*.ts".
@@ -184,6 +192,8 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
     @tool
 
     @tracing.bound
+
+    @live.tool_events
 
     @observe(as_type="tool", capture_output=False)
     def search_code(pattern: str, glob: str = "") -> str:
@@ -202,6 +212,8 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         @tool
 
         @tracing.bound
+
+        @live.tool_events
 
         @observe(as_type="tool", capture_output=False)
         def file_symbols(paths: list[str]) -> str:
@@ -298,6 +310,7 @@ def make_agent(
     code_only: bool = False,
     index_entries: list[dict] | None = None,
     generation: str = "rédaction",
+    callback_handler: Callable[..., None] | None = None,
 ) -> Agent:
     """Agent de rédaction. Le relecteur le réutilise : même préfixe de prompt, donc même cache."""
     return Agent(
@@ -312,7 +325,7 @@ def make_agent(
             repo_pack=repo_pack,
             code_only=code_only,
         ),
-        callback_handler=None,
+        callback_handler=callback_handler,
     )
 
 
@@ -357,6 +370,9 @@ def write_section(
         instructions=instructions or "(aucune consigne : couvre le sujet annoncé par le titre)",
         extra=extra,
     )
+    # Suivi en direct : le texte part vers l'écran au fur et à mesure que le modèle l'écrit.
+    stream = live.text_stream()
+    live.emit("scope_start", title=title, regeneration=bool(feedback))
     agent = make_agent(
         settings,
         explorer,
@@ -368,14 +384,22 @@ def write_section(
         repo_pack=repo_pack,
         code_only=code_only,
         index_entries=index_entries,
+        callback_handler=stream,
     )
     tracing.annotate(
         input={"title": title, "instructions": instructions, "feedback": feedback},
         metadata={"context_mode": context_mode, "language": language},
     )
-    text, continuations = run_with_continuation(agent, prompt)
+    try:
+        text, continuations = run_with_continuation(agent, prompt)
+    except Exception as exc:
+        stream.flush()
+        live.emit("scope_end", ok=False, message=str(exc)[:300])
+        raise
+    stream.flush()
     usage, tool_calls = agent_usage(agent)
     markdown = clean_section(text, title)
+    live.emit("scope_end", ok=True, tool_calls=tool_calls)
     tracing.annotate(output=markdown, metadata={"tool_calls": tool_calls, "continuations": continuations, **usage})
     return SectionDraft(markdown=markdown, usage=usage, tool_calls=tool_calls, continuations=continuations)
 

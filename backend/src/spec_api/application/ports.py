@@ -190,6 +190,26 @@ class TraceSummary:
     trace_url: str = ""
 
 
+@dataclass(frozen=True)
+class ActivityEvent:
+    """Un événement du fil d'activité d'un run. `id` est un curseur opaque et ordonné."""
+
+    id: str
+    data: dict[str, Any]
+
+
+class ActivityFeed(Protocol):
+    """Fil d'activité en direct écrit par le worker (texte en cours d'écriture, actions de l'agent)."""
+
+    @property
+    def enabled(self) -> bool: ...
+    async def read(self, run_id: str, after: str, *, block_ms: int, limit: int) -> list[ActivityEvent]:
+        """Événements postérieurs à `after`. Sans nouveauté, attend au plus `block_ms` millisecondes."""
+        ...
+
+    async def delete(self, run_id: str) -> None: ...
+
+
 class TraceStore(Protocol):
     @property
     def enabled(self) -> bool: ...

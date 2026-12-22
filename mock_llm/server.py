@@ -8,10 +8,15 @@ valeur : seul le câblage (outils, citations, Mermaid, assemblage) est exercé.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Débit du texte simulé : quelques mots toutes les quelques dizaines de millisecondes.
+STREAM_WORDS = 3
+STREAM_DELAY = float(os.environ.get("MOCK_STREAM_DELAY_MS", "40")) / 1000
 
 
 def _text(content) -> str:
@@ -126,18 +131,32 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         chunk = {**base, "object": "chat.completion.chunk"}
-        events = [
-            {**chunk, "choices": [{"index": 0, "delta": message, "finish_reason": None}]},
+        if "tool" in decision:
+            deltas = [message]
+        else:
+            # Le texte part par petits morceaux, comme un vrai modèle : c'est ce qui permet de
+            # vérifier l'affichage au fil de l'eau dans l'application.
+            words = re.findall(r"\S+\s*", decision["text"])
+            pieces = ["".join(words[i : i + STREAM_WORDS]) for i in range(0, len(words), STREAM_WORDS)]
+            deltas = [{"role": "assistant", "content": ""}] + [{"content": piece} for piece in pieces]
+        events = [{**chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]} for delta in deltas]
+        events += [
             {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
             {**chunk, "choices": [], "usage": usage},
         ]
-        payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
-        data = payload.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(data)
+        self.close_connection = True
+        for event in events:
+            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+            if len(deltas) > 1 and STREAM_DELAY:
+                time.sleep(STREAM_DELAY)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
     def _json(self, status: int, obj: dict) -> None:
         data = json.dumps(obj).encode()

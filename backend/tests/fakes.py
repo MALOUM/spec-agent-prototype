@@ -11,6 +11,8 @@ from typing import Any
 from dishka import Provider, Scope, provide
 
 from spec_api.application.ports import (
+    ActivityEvent,
+    ActivityFeed,
     ArtifactStore,
     HealthProbe,
     ModelCatalog,
@@ -175,8 +177,31 @@ class FakeCatalog:
         return ["spec-writer", "spec-indexer"]
 
 
+class FakeActivityFeed:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.events: dict[str, list[ActivityEvent]] = {}
+        self.deleted: list[str] = []
+
+    def push(self, run_id: str, **data: Any) -> str:
+        items = self.events.setdefault(run_id, [])
+        event_id = f"{len(items) + 1}-0"
+        items.append(ActivityEvent(id=event_id, data=data))
+        return event_id
+
+    async def read(self, run_id: str, after: str, *, block_ms: int, limit: int) -> list[ActivityEvent]:
+        position = int(after.split("-")[0])
+        return [e for e in self.events.get(run_id, []) if int(e.id.split("-")[0]) > position][:limit]
+
+    async def delete(self, run_id: str) -> None:
+        self.deleted.append(run_id)
+        self.events.pop(run_id, None)
+
+
 class Fakes:
     def __init__(self) -> None:
+        self.activity = FakeActivityFeed()
         self.store = InMemoryStore()
         self.engine = FakeEngine()
         self.langfuse = FakeLangfuse()
@@ -208,6 +233,10 @@ class FakeGatewayProvider(Provider):
     @provide
     def traces(self) -> TraceStore:
         return self._fakes.langfuse
+
+    @provide
+    def activity(self) -> ActivityFeed:
+        return self._fakes.activity
 
     @provide
     def models(self) -> ModelCatalog:

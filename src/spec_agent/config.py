@@ -42,6 +42,8 @@ class Settings:
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     trace_strands_spans: bool = False
+    # Redis du fil d'activité en direct (vide : pas de suivi en direct).
+    events_redis_url: str = ""
     prompt_cache_ttl_s: float = 60.0
 
 
@@ -72,6 +74,7 @@ def load_settings() -> Settings:
         langfuse_host=_env("LANGFUSE_HOST"),
         langfuse_public_key=_env("LANGFUSE_PUBLIC_KEY"),
         langfuse_secret_key=_env("LANGFUSE_SECRET_KEY"),
+        events_redis_url=_env("EVENTS_REDIS_URL"),
         trace_strands_spans=_env("TRACE_STRANDS_SPANS", "false").lower() in ("1", "true", "yes"),
         prompt_cache_ttl_s=float(_env("PROMPT_CACHE_TTL_S", "60")),
     )

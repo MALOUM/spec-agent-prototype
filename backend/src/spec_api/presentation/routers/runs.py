@@ -1,13 +1,18 @@
+import asyncio
+import json
 import re
 import tempfile
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Header, Query, Request
+from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from spec_api.application.auth import AuthContext
+from spec_api.application.ports import ActivityFeed
 from spec_api.application.runs import RunUseCases
 from spec_api.domain.errors import InvalidInputError
 from spec_api.infrastructure.observability import REGENERATIONS, RUNS_CREATED
@@ -29,6 +34,10 @@ from spec_api.presentation.schemas import (
 router = APIRouter(tags=["runs"], route_class=DishkaRoute)
 
 _FILENAME = re.compile(r"[^\w.\- ]+")
+_CURSOR = re.compile(r"^\d{1,20}(-\d{1,20})?$")
+ACTIVITY_PING_S = 15
+ACTIVITY_MAX_S = 600
+ACTIVITY_BATCH = 500
 
 
 @router.put("/uploads/repo-zip", status_code=201)
@@ -173,3 +182,55 @@ async def get_traces(
     run_id: str, context: FromDishka[AuthContext], runs: FromDishka[RunUseCases]
 ) -> TraceSummaryOut:
     return TraceSummaryOut.of(await runs.traces(run_id))
+
+
+async def _activity_stream(
+    request: Request, feed: ActivityFeed, run_id: str, cursor: str, follow: bool
+) -> AsyncIterator[str]:
+    """Événements du run au format Server-Sent Events.
+
+    En suivi, la connexion reste ouverte (un commentaire toutes les 15 s la maintient) et se
+    ferme d'elle-même au bout de dix minutes : le navigateur se reconnecte seul et reprend après
+    le dernier événement reçu (`Last-Event-ID`). Sans suivi, l'historique est rendu puis `end`.
+    """
+    deadline = time.monotonic() + ACTIVITY_MAX_S
+    yield "retry: 2000\n\n"
+    while time.monotonic() < deadline:
+        if await request.is_disconnected():
+            return
+        events = await feed.read(
+            run_id, cursor, block_ms=ACTIVITY_PING_S * 1000 if follow else 0, limit=ACTIVITY_BATCH
+        )
+        for event in events:
+            cursor = event.id
+            yield f"id: {event.id}\ndata: {json.dumps(event.data, ensure_ascii=False)}\n\n"
+        if follow:
+            if not events:
+                yield ": ping\n\n"
+        elif len(events) < ACTIVITY_BATCH:
+            yield "event: end\ndata: {}\n\n"
+            return
+        await asyncio.sleep(0)
+
+
+@router.get("/runs/{run_id}/activity")
+async def get_activity(
+    run_id: str,
+    request: Request,
+    context: FromDishka[AuthContext],
+    runs: FromDishka[RunUseCases],
+    after: Annotated[str, Query(max_length=41)] = "0",
+    follow: bool = True,
+    last_event_id: Annotated[str | None, Header(max_length=41)] = None,
+) -> StreamingResponse:
+    """Fil d'activité en direct : texte en cours d'écriture et actions de l'agent."""
+    cursor = last_event_id or after
+    if not _CURSOR.match(cursor):
+        raise InvalidInputError("Curseur d'activité invalide.")
+    feed = await runs.activity_feed(run_id)
+    return StreamingResponse(
+        _activity_stream(request, feed, run_id, cursor, follow),
+        media_type="text/event-stream",
+        # X-Accel-Buffering : nginx transmet chaque événement sans le mettre en tampon.
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )

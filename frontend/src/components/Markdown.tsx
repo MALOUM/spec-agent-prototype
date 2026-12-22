@@ -52,15 +52,17 @@ function textOf(node: ReactNode): string {
 interface Props {
   markdown: string;
   onCitation?: (citation: Citation) => void;
+  /** Texte en cours d'écriture : les diagrammes, encore incomplets, ne sont pas rendus. */
+  streaming?: boolean;
 }
 
 /**
  * Rendu du Markdown produit par l'agent. Le HTML brut éventuel n'est pas interprété (comportement
  * par défaut de react-markdown) et seuls les liens http(s), mailto et `cite:` sont conservés.
  */
-export const Markdown = memo(function Markdown({ markdown, onCitation }: Props) {
+export const Markdown = memo(function Markdown({ markdown, onCitation, streaming }: Props) {
   return (
-    <div className="spec-prose">
+    <div className={streaming ? "spec-prose is-streaming" : "spec-prose"}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkCitations]}
         urlTransform={(url) => (url.startsWith("cite:") ? url : defaultUrlTransform(url))}
@@ -100,6 +102,13 @@ export const Markdown = memo(function Markdown({ markdown, onCitation }: Props) 
           pre({ children }) {
             const child = Children.toArray(children).find(isValidElement<{ className?: string; children?: ReactNode }>);
             if (child && /\blanguage-mermaid\b/.test(child.props.className ?? "")) {
+              if (streaming) {
+                return (
+                  <div className="not-prose my-4 rounded-xl border border-dashed border-line bg-raised/50 px-4 py-3 text-sm text-muted">
+                    Diagramme en cours d'écriture…
+                  </div>
+                );
+              }
               return <Mermaid code={textOf(child.props.children).trim()} />;
             }
             return <pre>{children}</pre>;
