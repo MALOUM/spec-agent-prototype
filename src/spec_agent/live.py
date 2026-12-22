@@ -113,7 +113,7 @@ def emit(kind: str, *, run_id: str = "", scope: str = "", **fields: Any) -> None
         pipe.xadd(key, {"e": json.dumps(event, ensure_ascii=False)}, maxlen=STREAM_MAX_EVENTS, approximate=True)
         pipe.expire(key, STREAM_TTL_S)
         pipe.execute()
-    except Exception as exc:  # le suivi en direct est un confort : jamais d'échec de tâche
+    except Exception as exc:  # noqa: BLE001 - le suivi en direct est un confort : jamais d'échec de tâche
         if not _warned:
             _warned = True
             log.warning("Fil d'activité indisponible (%s) : le run continue sans suivi en direct.", exc)
