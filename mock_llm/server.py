@@ -27,24 +27,24 @@ def decide(messages: list[dict]) -> dict:
     user_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "user")
 
     system_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
-    # Appels simples de l'indexation (sans outils) : réponses JSON minimales mais valides.
-    if "construire un index technique" in system_text:
-        paths = re.findall(r'<fichier path="([^"]+)">', user_text)
-        fiches = [
-            {
-                "path": path,
-                "role": f"Fiche simulée de {path}.",
-                "symbols": [{"name": "symbole_simule", "kind": "function", "lines": "L1", "summary": "Simulé."}],
-                "depends_on": [],
-                "notes": [],
-            }
-            for path in paths
-        ]
-        return {"text": json.dumps({"fiches": fiches})}
+    # Appels simples (sans outils) de l'indexation et de la relecture : JSON minimal mais valide.
+    if "pour en dresser la carte" in system_text:
+        paths = re.findall(r'<fichier path="([^"]+)"', user_text)
+        return {"text": json.dumps({"roles": {path: f"Rôle simulé de {path}." for path in paths}})}
     if "vue d'ensemble technique d'un dépôt" in system_text:
         return {"text": "Vue d'ensemble simulée du dépôt."}
-    if '{"paths"' in system_text:
-        return {"text": json.dumps({"paths": re.findall(r"^- (\S+) \(\d+ lignes\)", user_text, re.MULTILINE)[:3]})}
+    if "Tu vérifies les citations" in system_text:
+        count = len(re.findall(r"^### Item \d+", user_text, re.MULTILINE))
+        # Le premier item est mis en cause pour exercer la correction.
+        items = [{"id": i, "verdict": "non" if i == 0 else "oui", "raison": "simulé" if i == 0 else ""} for i in range(count)]
+        return {"text": json.dumps({"items": items})}
+    if "Relève ce qui se contredit" in system_text:
+        ids = re.findall(r'<section id="([^"]+)"', user_text)
+        return {"text": json.dumps({"problemes": [{"sections": ids[:1], "probleme": "Contradiction simulée.", "extraits": []}]})}
+    if "<defauts>" in user_text and not tool_results:
+        line = re.search(r"^Le fichier .* a été lu par le modèle simulé .*$", user_text, re.MULTILINE)
+        edits = [{"old": line.group(0), "new": line.group(0) + " Passage relu par le correcteur simulé."}] if line else []
+        return {"text": json.dumps({"edits": edits, "non_resolus": []})}
 
     if not tool_results:
         return {"tool": "list_dir", "args": {"path": ".", "depth": 1}}

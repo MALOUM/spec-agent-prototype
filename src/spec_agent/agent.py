@@ -12,6 +12,7 @@ from strands.models.model import CacheConfig
 from strands.types.exceptions import MaxTokensReachedException
 
 from .config import Settings
+from .index import render_symbols
 from .repo import RepoExplorer
 
 SYSTEM_PROMPT = """Tu es un architecte logiciel senior. Tu rédiges UNE section d'une \
@@ -75,22 +76,22 @@ find_files et list_dir. Arborescence de premier niveau :
 ```
 """
 
-# Mode index : la vue d'ensemble et le catalogue sont communs à toutes les sections (préfixe
-# mis en cache) ; les fiches détaillées, propres à la section, vont dans le message.
-CONTEXT_INDEX = """Le dépôt a été indexé au préalable. Tu disposes de sa vue d'ensemble et du \
-catalogue de ses fichiers ci-dessous ; si des fiches détaillées sont jointes au message, leurs \
-références de lignes ([fichier:L10-L42]) ont été relevées sur le code numéroté : tu peux les \
-citer telles quelles pour situer un symbole. Pour toute affirmation \
-précise sur un comportement, lis d'abord le passage avec read_files, en regroupant toutes tes \
-lectures dans un minimum d'appels.
+# Mode index : la vue d'ensemble et la carte sont communes à toutes les sections (préfixe
+# mis en cache).
+CONTEXT_INDEX = """Le dépôt a été analysé au préalable. Tu disposes ci-dessous de sa vue d'ensemble \
+et de sa carte : pour chaque fichier, son rôle, ses principaux symboles avec leurs lignes et les \
+fichiers qui l'utilisent. Les lignes des symboles ont été relevées par analyse syntaxique : elles \
+sont exactes et te disent où lire. La carte ne montre pas le corps du code : avant d'affirmer un \
+comportement, lis le passage avec read_files, en regroupant tes lectures dans un minimum d'appels. \
+file_symbols donne la liste complète des symboles d'un fichier quand la carte l'abrège (+N).
 
 <vue_d_ensemble>
 {overview}
 </vue_d_ensemble>
 
-<catalogue>
+<carte_du_depot>
 {catalog}
-</catalogue>"""
+</carte_du_depot>"""
 
 CONTEXT_TOOLS = """Arborescence du dépôt :
 ```
@@ -137,7 +138,7 @@ def build_model(settings: Settings) -> LiteLLMModel:
     return LiteLLMModel(client_args=client_args, **config)
 
 
-def build_tools(explorer: RepoExplorer) -> list:
+def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None) -> list:
     @tool
     def list_dir(path: str = ".", depth: int = 2) -> str:
         """Liste l'arborescence d'un dossier du dépôt.
@@ -196,7 +197,25 @@ def build_tools(explorer: RepoExplorer) -> list:
         """
         return _safe(lambda: explorer.search_code(pattern, glob))
 
-    return [list_dir, read_file, read_files, find_files, search_code]
+    tools = [list_dir, read_file, read_files, find_files, search_code]
+    if index_entries:
+        by_path = {entry["path"]: entry for entry in index_entries}
+
+        @tool
+        def file_symbols(paths: list[str]) -> str:
+            """Liste tous les symboles de fichiers du dépôt (classes, fonctions, titres) avec leurs lignes.
+
+            Args:
+                paths: Chemins relatifs à la racine du dépôt, 8 au plus.
+            """
+            parts = []
+            for path in list(paths)[:8]:
+                entry = by_path.get(str(path).strip().lstrip("./"))
+                parts.append(render_symbols(entry) if entry else f"Erreur : {path} n'est pas dans la carte.")
+            return "\n\n".join(parts) or "Aucun chemin."
+
+        tools.append(file_symbols)
+    return tools
 
 
 def _safe(call) -> str:
@@ -264,6 +283,43 @@ def run_with_continuation(agent: Agent, prompt: str) -> tuple[str, int]:
             prompt = CONTINUE_PROMPT
 
 
+def make_agent(
+    settings: Settings,
+    explorer: RepoExplorer,
+    *,
+    language: str,
+    repo: str,
+    commit_sha: str,
+    overview: dict,
+    context_mode: str = "tools",
+    repo_pack: str = "",
+    code_only: bool = False,
+    index_entries: list[dict] | None = None,
+) -> Agent:
+    """Agent de rédaction. Le relecteur le réutilise : même préfixe de prompt, donc même cache."""
+    return Agent(
+        model=build_model(settings),
+        tools=build_tools(explorer, index_entries),
+        system_prompt=build_system_prompt(
+            language=language,
+            repo=repo,
+            commit_sha=commit_sha,
+            overview=overview,
+            context_mode=context_mode,
+            repo_pack=repo_pack,
+            code_only=code_only,
+        ),
+        callback_handler=None,
+    )
+
+
+def agent_usage(agent: Agent) -> tuple[dict, int]:
+    metrics = agent.event_loop_metrics
+    usage = dict(getattr(metrics, "accumulated_usage", {}) or {})
+    tool_calls = sum(getattr(m, "call_count", 0) for m in getattr(metrics, "tool_metrics", {}).values())
+    return usage, tool_calls
+
+
 def write_section(
     settings: Settings,
     explorer: RepoExplorer,
@@ -280,6 +336,7 @@ def write_section(
     context_mode: str = "tools",
     repo_pack: str = "",
     code_only: bool = False,
+    index_entries: list[dict] | None = None,
 ) -> SectionDraft:
     extra = ""
     if feedback:
@@ -290,42 +347,26 @@ def write_section(
         if previous_markdown:
             extra += f"\nVersion précédente :\n<version_precedente>\n{previous_markdown}\n</version_precedente>\n"
 
-    if context_mode == "index" and repo_pack:
-        fiches = json.loads(repo_pack)["fiches"]
-        if fiches:
-            extra = (
-                f"\nFiches détaillées des fichiers retenus pour cette section :\n<fiches>\n{fiches}\n</fiches>\n" + extra
-            )
-        else:
-            extra = (
-                "\nAucune fiche détaillée n'est jointe : le catalogue te sert de carte. Repère les fichiers "
-                "utiles, puis lis le code avec read_files avant d'affirmer quoi que ce soit.\n" + extra
-            )
-
     prompt = USER_PROMPT.format(
         outline="\n".join(f"- {t}" for t in outline),
         title=title,
         instructions=instructions or "(aucune consigne : couvre le sujet annoncé par le titre)",
         extra=extra,
     )
-    agent = Agent(
-        model=build_model(settings),
-        tools=build_tools(explorer),
-        system_prompt=build_system_prompt(
-            language=language,
-            repo=repo,
-            commit_sha=commit_sha,
-            overview=overview,
-            context_mode=context_mode,
-            repo_pack=repo_pack,
-            code_only=code_only,
-        ),
-        callback_handler=None,
+    agent = make_agent(
+        settings,
+        explorer,
+        language=language,
+        repo=repo,
+        commit_sha=commit_sha,
+        overview=overview,
+        context_mode=context_mode,
+        repo_pack=repo_pack,
+        code_only=code_only,
+        index_entries=index_entries,
     )
     text, continuations = run_with_continuation(agent, prompt)
-    metrics = agent.event_loop_metrics
-    usage = dict(getattr(metrics, "accumulated_usage", {}) or {})
-    tool_calls = sum(getattr(m, "call_count", 0) for m in getattr(metrics, "tool_metrics", {}).values())
+    usage, tool_calls = agent_usage(agent)
     return SectionDraft(
         markdown=clean_section(text, title), usage=usage, tool_calls=tool_calls, continuations=continuations
     )

@@ -81,17 +81,21 @@ flowchart LR
     cli["CLI"] -->|"template + declenchement"| hatchet["Hatchet Lite"]
     hatchet --> ingest["ingest : zip du repo vers S3"]
     ingest --> plan["plan : sections du template + pack Repomix"]
-    plan --> sections["write-section x N : un agent Strands par section"]
-    sections --> assemble["assemble : spec.md + verification"]
+    plan --> index["index : carte du depot (tree-sitter)"]
+    index --> sections["write-section x N : un agent Strands par section"]
+    sections --> review["review : verifier puis corriger"]
+    review --> assemble["assemble : spec.md + annexe"]
     sections <-->|"LiteLLM"| llm["Modele"]
-    ingest & plan & sections & assemble <--> s3[("S3")]
+    ingest & plan & index & sections & review & assemble <--> s3[("S3")]
     assemble --> out["out/run_id/spec.md"]
 ```
 
 1. **ingest** télécharge l'archive zip du dépôt à un commit précis et la dépose sur S3 (`runs/<run_id>/repo.zip`). Avec `--zip-key`, le zip déjà présent sur S3 est utilisé tel quel.
 2. **plan** découpe le template en sections et prépare le contexte commun avec Repomix (voir plus bas).
-3. **write-section** est lancée une fois par section. Chaque tâche rapatrie le zip et le pack depuis S3, puis lance un agent Strands équipé de quatre outils en lecture seule : `list_dir`, `read_file`, `find_files`, `search_code`. La première section tourne seule pour écrire le cache de prompt, les autres le relisent en parallèle. Chaque tâche est rejouée seule en cas d'échec (2 reprises). Une réponse coupée par la limite de tokens est continuée, pas relancée.
-4. **assemble** concatène les sections, vérifie les citations et ajoute une annexe de vérification.
+3. **write-section** est lancée une fois par section. Chaque tâche rapatrie le zip et le pack depuis S3, puis lance un agent Strands équipé d'outils en lecture seule : `list_dir`, `read_file`, `read_files`, `find_files`, `search_code`, et `file_symbols` quand le dépôt a une carte. La première section tourne seule pour écrire le cache de prompt, les autres le relisent en parallèle. Chaque tâche est rejouée seule en cas d'échec (2 reprises). Une réponse coupée par la limite de tokens est continuée, pas relancée.
+4. **index** dresse la carte du dépôt quand il est trop gros pour être donné en entier (voir plus bas).
+5. **review** relit toutes les sections : citations confrontées au code, cohérence entre sections, syntaxe des diagrammes, puis correction ciblée (voir plus bas).
+6. **assemble** concatène les sections, vérifie les citations et ajoute une annexe de vérification.
 
 Tout l'état d'un run est sur S3 sous `runs/<run_id>/` : `repo.zip`, `template.md`, `plan.json`, `repo-pack.md`, `sections/<id>.md` et `.json`, `spec.md`, `report.json`. Un worker peut donc reprendre n'importe quelle étape sans disque partagé.
 
@@ -102,8 +106,8 @@ Repomix emballe le dépôt en un seul fichier. Selon sa taille en tokens, compar
 | Mode | Quand | Ce que reçoit chaque agent |
 |---|---|---|
 | Pack complet | le dépôt entier tient dans le budget | tous les fichiers, lignes numérotées ; les outils servent rarement |
-| Index (catalogue) | le pack complet ne tient pas (défaut) | la vue d'ensemble et le catalogue des fichiers, qui servent de carte ; le détail passe par les outils. Voir ci-dessous |
-| Carte compressée | `INDEX_ENABLED=false` et le pack compressé tient, au besoin réduit au code | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
+| Carte du dépôt | le pack complet ne tient pas (défaut) | la vue d'ensemble et la carte des fichiers (rôle, symboles avec leurs lignes, « utilisé par ») ; le détail passe par les outils. Voir ci-dessous |
+| Carte compressée Repomix | `INDEX_ENABLED=false` et le pack compressé tient, au besoin réduit au code | signatures et structure (tree-sitter) ; l'agent lit le détail avec ses outils |
 | Outils seuls | `INDEX_ENABLED=false` et rien ne tient, ou `REPO_PACK_MAX_TOKENS=0` | l'arborescence ; tout passe par les outils |
 
 Ce contexte est placé dans le prompt système, identique pour toutes les sections d'un run : il est facturé une fois en écriture de cache, puis relu à tarif réduit. Le cache est activé pour les modèles Claude (en direct ou derrière OpenRouter ou un proxy LiteLLM) et laissé au choix de Strands pour les autres.
@@ -122,16 +126,50 @@ Sur un dépôt plus gros, `pallets/flask` (230 fichiers, 383 509 tokens en pack 
 
 Repomix est lancé avec le fichier de configuration du projet (`repomix.config.json`), jamais avec celui du dépôt analysé, et son contrôle de sécurité écarte les fichiers qui semblent contenir des secrets.
 
-### Gros dépôts : indexer une fois, puis rédiger
+### Gros dépôts : dresser la carte une fois, puis rédiger
 
-Quand le dépôt ne tient pas en pack complet, il est lu **une seule fois** au lieu d'être réexploré par chaque section.
+Quand le dépôt ne tient pas en pack complet, l'étape **`index`** en dresse la carte une seule fois, au lieu de laisser chaque section le réexplorer.
 
-1. **`index`** (étape du workflow) découpe les fichiers en petits lots et lance une tâche Hatchet `index-batch` par lot, en parallèle. Chaque tâche est un appel simple au modèle `LLM_MODEL_INDEX`, sans boucle d'agent : il lit les fichiers numérotés et écrit une **fiche** par fichier (rôle, symboles avec leurs lignes, dépendances, notes). Un fichier sans fiche valide est repris seul.
-2. Un catalogue (une ligne par fichier, avec « utilisé par ») et une vue d'ensemble sont construits à partir des fiches.
-3. À la rédaction, le rédacteur reçoit la vue d'ensemble et le catalogue (préfixe commun, mis en cache), qui lui servent de **carte**. Il va ensuite lire le code lui-même avec ses outils, dont `read_files` qui lit plusieurs passages en un appel. C'est le réglage par défaut (`INDEX_MAX_FICHES=0`, `INDEX_CATALOG=compact`).
-4. En option (`INDEX_MAX_FICHES=8` par exemple), un petit appel choisit les fiches utiles à la section et les joint au message. La section couvre un peu plus large et coûte un peu moins, mais elle recopie parfois une erreur de fiche sans relire le code.
+1. **Analyse syntaxique, sans modèle.** tree-sitter relève les symboles de chaque fichier de code (classes, fonctions, méthodes, types, constantes de premier niveau) avec leurs lignes exactes. Pour les documents, ce sont les titres ; pour les fichiers de configuration, les clés principales. Sur un dépôt de 330 fichiers, c'est moins d'une seconde.
+2. **Liens entre fichiers.** Un fichier « utilise » un autre s'il emploie un nom que l'autre déclare. On en tire la liste « utilisé par » et un rang (PageRank) : les fichiers centraux gardent plus de symboles dans la carte. C'est une approximation par les noms, pas une résolution des imports.
+3. **Un rôle par fichier.** Le modèle `LLM_MODEL_INDEX` écrit une phrase par fichier, par lots de 40, à partir des premières lignes et des symboles. Les rôles sont gardés par empreinte de fichier : sur une nouvelle version du dépôt, seuls les fichiers modifiés sont redécrits.
+4. **Vue d'ensemble** rédigée par le modèle principal à partir de la carte.
 
-L'index est stocké sous `index/<dépôt>/<empreinte du zip>/` et ne dépend pas du template : un autre template, une régénération ou un nouveau run sur le même contenu le réutilisent. Une indexation interrompue reprend là où elle s'est arrêtée.
+Le rédacteur reçoit la vue d'ensemble et la carte dans le préfixe commun mis en cache, plafonnée à environ 35 000 tokens. Il lit ensuite le code avec ses outils : `read_files` lit plusieurs passages en un appel, `file_symbols` donne tous les symboles d'un fichier quand la carte les abrège.
+
+La carte est stockée sous `index/<dépôt>/<empreinte du zip>/` et ne dépend pas du template : un autre template, une régénération ou un nouveau run sur le même contenu la réutilisent.
+
+Cette carte remplace une première version où un modèle écrivait une fiche détaillée par fichier. Mesure sur `GanymedeNil/Keypost` (327 fichiers) : 9 appels et environ 0,14 $ au lieu de 103 appels et 0,43 $, et un run complet en 3 min 43 au lieu de 9 min, relecture comprise.
+
+### Relecture : vérifier puis corriger
+
+Après la rédaction, l'étape **`review`** contrôle ce qui a été écrit et ne corrige que ce qui cloche.
+
+1. **Citations confrontées au code.** Pour chaque citation, le modèle `LLM_MODEL_REVIEW` (bon marché) reçoit la phrase et les lignes citées, avec 12 lignes de marge, et répond « exacte », « imprécise » ou « non étayée ». Si la bonne plage est visible dans l'extrait, il la donne et elle est reportée dans la spec sans passer par un agent.
+2. **Cohérence entre sections.** Un appel au modèle principal lit toute la spec et relève ce qui se contredit : un décompte et sa liste, un même élément nommé ou chiffré différemment.
+3. **Diagrammes.** Chaque bloc Mermaid passe par le vrai analyseur Mermaid (`tools/mermaid-check`, sous Node, sans navigateur).
+4. **Correction ciblée.** Pour chaque section qui a des défauts (citation non étayée ou invalide, contradiction, diagramme en erreur), l'agent de rédaction relit le code et renvoie des remplacements, appliqués seulement si le passage d'origine est présent une seule fois. Le reste de la section n'est pas réécrit. La version d'avant relecture est gardée dans `sections/history/`.
+
+Par défaut, les citations seulement imprécises dont la plage n'a pas pu être reportée restent telles quelles et sont comptées dans le rapport. `REVIEW_FIX_IMPRECISE=true` les confie aussi à l'agent. Les citations ne sont pas recontrôlées après correction. Une section régénérée à la main (`regenerate`) n'est pas relue.
+
+Mesures sur deux dépôts créés après septembre 2026, donc inconnus du modèle (Sonnet 5.5 pour la rédaction, Haiku 5.5 pour l'index et le contrôle des citations, workflow Hatchet complet, le 22 décembre 2026) :
+
+| | Keypost, avant | Keypost, après | agent-eval-loop, avant | agent-eval-loop, après |
+|---|---|---|---|---|
+| Durée du run | 9 min | 3 min 43, puis 2 min 38 index réutilisé | environ 6 min | environ 3 min, index réutilisé |
+| Index | 0,43 $ | 0,14 $ | 0,27 $ | 0,10 $ |
+| Rédaction | 1,51 $ | 1,51 $ | 1,34 $ | 1,45 $ |
+| Relecture | sans objet | 0,51 $ | sans objet | 0,62 $ |
+| Citations (invalides) | 348 (0) | 345 (0) | 373 (30) | 486 (0) |
+| Contradictions relevées, plages ajustées, passages corrigés | sans objet | 3, 26, 7 | sans objet | 5, 24, 18 |
+| Citations exactes selon le juge | 47 sur 63 | 47 sur 63 | 36 sur 49 | 51 sur 63 |
+| Couverture selon le juge | 8 sur 10 | non mesurée | 8 sur 10 | 9 sur 10 |
+
+« Avant » : index par fiches, sans relecture. « Après » : carte tree-sitter et relecture. Le juge est Sonnet, qui compare un échantillon de citations au code ; ce n'est pas une relecture humaine, et avec un run par colonne les écarts de quelques points ne sont pas significatifs. Ce que montrent ces chiffres : l'index coûte trois fois moins et le run dure deux à trois fois moins ; la relecture trouve et corrige des contradictions réelles pour environ 0,55 $ ; la précision des citations ne bouge pas sur Keypost et monte sur agent-eval-loop. Avec `REVIEW_FIX_IMPRECISE=true`, un essai a donné 46 sur 56 et 45 sur 56 citations exactes, pour une relecture à 1,00 $ et 0,84 $. Aucun diagramme en erreur n'a été rencontré dans ces runs : le contrôle Mermaid n'a donc été exercé que par les tests.
+
+### Historique : comparaison des variantes de la première version
+
+Ces mesures datent de la première version de l'index, où un modèle écrivait une fiche par fichier. Elles ont conduit au choix « une carte seule plutôt que des fiches dans le prompt », que la carte tree-sitter prolonge. Les réglages `INDEX_MAX_FICHES` et `INDEX_CATALOG` cités n'existent plus.
 
 Comparaison sur `pallets/flask` (230 fichiers), les 7 sections du template fourni, via OpenRouter, le 22 décembre 2026. Un seul run par variante : les écarts faibles ne sont pas significatifs.
 
@@ -155,9 +193,7 @@ Ce qu'on en retient :
 - Haiku à la rédaction coûte 13 à 25 fois moins, avec des sections nettement moins complètes.
 - Dans le coût Sonnet, la sortie pèse environ 0,50 $ et les écritures de cache 0,55 $ : c'est là que se trouvent les prochains gains.
 
-Le « utilisé par » du catalogue complet est déduit des dépendances déclarées dans les fiches, pas d'un vrai graphe d'appels. Avec le réglage par défaut, seuls le rôle de chaque fichier et la vue d'ensemble servent : l'indexation pourrait produire des fiches bien plus courtes.
-
-Sur deux dépôts créés après septembre 2026, donc inconnus du modèle, avec le réglage par défaut et le workflow Hatchet complet :
+Le réglage « catalogue seul » sur deux dépôts inconnus du modèle donnait alors :
 
 | Dépôt | Fichiers indexés | Durée | Rédaction | Index | Citations (invalides) | Citations exactes | Couverture |
 |---|---|---|---|---|---|---|---|
@@ -170,7 +206,8 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 
 - L'agent cite ses sources sous la forme `[chemin/fichier.py:L10-L42]`. À l'assemblage, chaque citation est vérifiée : le fichier doit exister et la plage de lignes doit être valide. Les citations invalides sont listées dans l'annexe.
 - Ce qui est absent ou déduit sans preuve est signalé par `> ⚠️ **Incertain** : …`.
-- Les blocs Mermaid font l'objet d'un contrôle minimal (type de diagramme reconnu, bloc fermé). Ils ne sont pas rendus.
+- Les chemins abrégés (`[app.py:L3]` pour `src/pkg/app.py`) sont complétés quand un seul fichier correspond.
+- Les blocs Mermaid sont analysés par le vrai analyseur Mermaid à la relecture. Sans relecture, seul un contrôle minimal est fait (type de diagramme reconnu, bloc fermé).
 
 ### Sécurité
 
@@ -192,10 +229,11 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `WORKER_SLOTS` | Sections rédigées en parallèle | `4` |
 | `REPO_PACK_MAX_TOKENS` | Budget du pack Repomix (0 pour le désactiver) | `120000` |
 | `PROMPT_CACHE` | Cache de prompt | `true` |
-| `LLM_MODEL_INDEX` | Modèle de l'indexation (vide : `LLM_MODEL`) | (vide) |
-| `INDEX_ENABLED` | Indexer les dépôts trop gros pour le pack complet | `true` |
-| `INDEX_MAX_FICHES` | Fiches détaillées jointes à chaque section (0 : catalogue seul) | `0` |
-| `INDEX_CATALOG` | `compact` (chemin et rôle) ou `full` (symboles et « utilisé par ») | `compact` |
+| `LLM_MODEL_INDEX` | Modèle qui écrit le rôle de chaque fichier (vide : `LLM_MODEL`) | (vide) |
+| `INDEX_ENABLED` | Dresser la carte des dépôts trop gros pour le pack complet | `true` |
+| `REVIEW_ENABLED` | Relecture automatique après la rédaction | `true` |
+| `REVIEW_FIX_IMPRECISE` | Faire reprendre aussi les citations seulement imprécises | `false` |
+| `LLM_MODEL_REVIEW` | Modèle qui confronte les citations au code (vide : `LLM_MODEL_INDEX`) | (vide) |
 
 Pour passer par un proxy LiteLLM : `LLM_MODEL=openai/<alias du proxy>`, `LLM_API_BASE=http://<proxy>:4000`, `LLM_API_KEY=<clé virtuelle>`.
 
@@ -211,7 +249,9 @@ pytest
 | `src/spec_agent/workflows.py` | Workflows et tâches Hatchet |
 | `src/spec_agent/pipeline.py` | Étapes métier, indépendantes de Hatchet |
 | `src/spec_agent/agent.py` | Agent Strands, prompts, outils |
-| `src/spec_agent/index.py` | Fiches par fichier, catalogue, vue d'ensemble, sélection par section |
+| `src/spec_agent/index.py` | Carte du dépôt : symboles tree-sitter, liens entre fichiers, rôles, vue d'ensemble |
+| `src/spec_agent/review.py` | Relecture : citations, cohérence, diagrammes, correction ciblée |
+| `tools/mermaid-check/` | Analyse de syntaxe Mermaid sous Node |
 | `src/spec_agent/repopack.py` | Pack Repomix et choix du mode de contexte |
 | `src/spec_agent/repo.py` | Téléchargement, extraction sûre, exploration du dépôt |
 | `src/spec_agent/citations.py` | Vérification des citations et des blocs Mermaid |
@@ -221,8 +261,9 @@ pytest
 ## Limites du prototype
 
 - Pas d'interface de relecture : la boucle humaine passe par la CLI.
-- Le mode index n'a pas de fiches par module ni de graphe de dépendances tree-sitter : les flux qui traversent plusieurs modules reposent sur la vue d'ensemble et sur les lectures de l'agent. Pas de réindexation incrémentale par fichier modifié : un nouveau commit réindexe tout.
-- Pas de rendu Mermaid pour valider la syntaxe des diagrammes.
+- La carte relie les fichiers par les noms employés, sans résoudre les imports : deux fonctions de même nom dans deux fichiers se confondent en partie. Les langages sans grammaire déclarée dans `index.py` n'ont pas de symboles, seulement un rôle.
+- La relecture ne recontrôle pas ses propres corrections, et son contrôle des citations est fait par un petit modèle : c'est un filtre, pas une preuve.
+- L'image embarque environ 180 Mo de grammaires tree-sitter et 60 Mo pour l'analyseur Mermaid.
 - Hatchet Lite et RustFS conviennent au développement, pas à la production.
 - Le cache de prompt dure environ 5 minutes : une régénération tardive réécrit le cache.
 

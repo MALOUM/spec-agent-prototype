@@ -40,17 +40,32 @@ def _print_report(report: dict, spec_path: Path) -> None:
             "full": "pack complet du dépôt",
             "map": "carte compressée du dépôt",
             "tools": "outils seuls",
-            "index": "index du dépôt (catalogue)",
+            "index": "carte du dépôt (tree-sitter)",
         }
         print(f"Contexte : {labels.get(context.get('mode'), context.get('mode'))} ({context.get('tokens', 0)} tokens)")
     index = report.get("index")
     if index:
         state = "réutilisé" if index.get("reused") else "construit pendant ce run"
         print(
-            f"Index : {index['files']} fichiers ({len(index['files_without_fiche'])} sans fiche), {state}, "
-            f"modèle {index['model']}, "
+            f"Index : {index['files']} fichiers, {index.get('symbols', 0)} symboles, {state}, "
+            f"rôles par {index['model']} ({index.get('roles_reused', 0)} repris d'une version précédente), "
             f"{index['input_tokens'] + index['overview_input_tokens']} tokens en entrée, "
             f"{index['output_tokens'] + index['overview_output_tokens']} en sortie"
+        )
+    review = report.get("review")
+    if review:
+        verdicts = review["verdicts"]
+        print(
+            f"Relecture : {review['citations_checked']} citations confrontées au code "
+            f"({verdicts['oui']} exactes, {verdicts['partiel']} imprécises, {verdicts['non']} non étayées), "
+            f"{review['contradictions']} contradictions relevées, {review.get('ranges_fixed', 0)} plages de lignes "
+            f"ajustées, {review['edits_applied']} passages corrigés"
+        )
+        print(
+            f"  coût de la relecture : {review['verify_input_tokens'] + review['coherence_input_tokens']} tokens "
+            f"en entrée pour les contrôles, {review['input_tokens']} en entrée "
+            f"(dont {review['cache_read_tokens']} lus depuis le cache) et {review['output_tokens']} en sortie "
+            "pour les corrections"
         )
     for meta in report["sections"]:
         print(f"  - {meta['section_id']} (v{meta['version']}) : {meta['title']}")

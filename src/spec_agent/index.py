@@ -1,9 +1,12 @@
-"""Index du dépôt : le dépôt est lu une fois, les sections sont écrites à partir de fiches.
+"""Carte du dépôt : le dépôt est analysé une fois, sans modèle, puis sert de carte aux rédacteurs.
 
-- `index_batch` : un appel simple (sans boucle d'agent) lit quelques fichiers numérotés et
-  produit une fiche par fichier, chaque élément gardant sa référence de lignes ;
-- `build_overview` : vue d'ensemble du dépôt à partir du catalogue des fiches ;
-- `select_paths` : choisit les fiches utiles à une section.
+- `scan_repo` : tree-sitter relève les symboles de chaque fichier de code avec leurs lignes
+  exactes ; les titres des documents et les clés des fichiers de configuration jouent le
+  même rôle pour le reste du dépôt ;
+- `link_files` : graphe « qui référence qui » entre fichiers, et rang de chaque fichier ;
+- `describe_files` : une phrase de rôle par fichier, demandée par lots à un modèle bon
+  marché, et gardée d'un commit à l'autre tant que le fichier ne change pas ;
+- `build_overview` : vue d'ensemble du dépôt à partir de la carte.
 
 L'index est stocké sur S3 sous `index/<dépôt>/<empreinte>/` et ne dépend pas du template :
 il est réutilisé par les runs suivants sur le même contenu.
@@ -14,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import litellm
@@ -23,37 +27,50 @@ from .repo import RepoExplorer
 from .template import slugify
 
 SKIP_SUFFIXES = (".lock", ".svg", ".min.js", ".min.css", ".map", ".snap", ".ipynb")
-MAX_FILE_BYTES = 150_000
-# Lots petits : la réponse (une fiche par fichier) doit tenir sans être coupée.
-BATCH_CHARS = 30_000
-BATCH_FILES = 4
+MAX_FILE_BYTES = 400_000
+MAX_SYMBOLS_PER_FILE = 150
+ROLE_BATCH_FILES = 40
+ROLE_WORKERS = 6
+# Budget de la carte dans le prompt, en caractères (environ 35 000 tokens).
+CATALOG_MAX_CHARS = 120_000
 
-FICHES_SYSTEM = """Tu analyses des fichiers d'un dépôt pour construire un index technique. \
-Pour chaque fichier fourni (lignes numérotées), produis une fiche factuelle. N'invente rien.
+LANGUAGES = {
+    ".py": "python", ".pyi": "python", ".go": "go", ".ts": "typescript", ".mts": "typescript",
+    ".tsx": "tsx", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
+    ".cjs": "javascript", ".java": "java", ".rs": "rust", ".rb": "ruby", ".php": "php",
+    ".cs": "csharp", ".kt": "kotlin", ".kts": "kotlin", ".c": "c", ".h": "c", ".cc": "cpp",
+    ".cpp": "cpp", ".hpp": "cpp", ".swift": "swift", ".scala": "scala",
+}
 
-Réponds uniquement avec un objet JSON de la forme :
-{"fiches": [{
-  "path": "chemin exact du fichier",
-  "role": "une phrase : à quoi sert ce fichier",
-  "symbols": [{"name": "Classe.methode ou fonction", "kind": "class|function|method|constant|section",
-               "lines": "L10-L42", "summary": "une phrase"}],
-  "depends_on": ["modules ou chemins importés ou référencés"],
-  "notes": [{"text": "comportement notable, limite, valeur par défaut, piège", "lines": "L12-L15"}]
-}]}
+# Types de nœuds tree-sitter qui déclarent un symbole, toutes grammaires confondues.
+_DEF_RE = re.compile(
+    r"^(?:(?:async_)?function|method|class|interface|struct|enum|trait|type(?:_alias)?|module|"
+    r"namespace|object|protocol|record|constructor|singleton_method|abstract_class|mod|impl)"
+    r"(?:_(?:definition|declaration|item|spec|signature|specifier))?$"
+)
+_KINDS = (
+    ("method", "méthode"), ("constructor", "méthode"), ("function", "fonction"), ("class", "classe"),
+    ("interface", "interface"), ("struct", "struct"), ("enum", "enum"), ("trait", "trait"),
+    ("impl", "impl"), ("type", "type"), ("mod", "module"), ("namespace", "module"),
+    ("object", "objet"), ("protocol", "interface"), ("record", "classe"),
+)
+# Une fois dans le corps d'une fonction, on ne descend plus : les définitions locales n'aident pas.
+_BODY_STOP = ("function", "method", "constructor", "lambda", "arrow_function", "closure")
+_IDENT_TYPES = {"identifier", "type_identifier", "property_identifier", "field_identifier", "constant"}
+_NAME_FIELDS = ("name", "type")
 
-Règles : une fiche par fichier, dans l'ordre donné. Les numéros de ligne sont ceux affichés. \
-Au plus 15 symboles par fichier, les plus structurants d'abord. Pour un fichier de documentation \
-ou de configuration, les symboles sont ses sections ou clés principales. Rédige en {language}."""
+ROLES_SYSTEM = """Tu décris les fichiers d'un dépôt pour en dresser la carte. Pour chaque fichier, \
+on te donne son chemin, ses premières lignes et ses symboles principaux. Écris une phrase \
+factuelle de 25 mots au plus qui dit à quoi sert le fichier. N'invente rien : si le contenu ne \
+suffit pas, décris ce qui est visible.
 
-OVERVIEW_SYSTEM = """Tu rédiges la vue d'ensemble technique d'un dépôt à partir du catalogue de \
-ses fichiers (chemin, rôle, symboles principaux, dépendances). En 60 lignes au plus, en Markdown, \
-en {language} : objectif du projet, découpage en modules et rôle de chacun, flux principaux entre \
-modules, points d'entrée, outillage. Cite les chemins des fichiers. N'invente rien."""
+Réponds uniquement avec un objet JSON : {"roles": {"chemin exact": "phrase", ...}}. \
+Rédige en {language}."""
 
-SELECT_SYSTEM = """Tu prépares la rédaction d'une section de spécification technique. À partir du \
-catalogue des fichiers du dépôt, choisis les fichiers dont la fiche détaillée est utile pour \
-cette section, {max_selected} au plus, les plus importants d'abord.
-Réponds uniquement avec un objet JSON : {{"paths": ["chemin1", "chemin2"]}}"""
+OVERVIEW_SYSTEM = """Tu rédiges la vue d'ensemble technique d'un dépôt à partir de la carte de \
+ses fichiers (chemin, rôle, symboles principaux, fichiers qui l'utilisent). En 60 lignes au plus, \
+en Markdown, en {language} : objectif du projet, découpage en modules et rôle de chacun, flux \
+principaux entre modules, points d'entrée, outillage. Cite les chemins des fichiers. N'invente rien."""
 
 
 def index_prefix(repo: str, zip_path: Path) -> str:
@@ -62,11 +79,12 @@ def index_prefix(repo: str, zip_path: Path) -> str:
     return f"index/{slugify(repo)}/{digest}"
 
 
-def fiche_key(prefix: str, path: str) -> str:
-    return f"{prefix}/files/{path}.json"
+def roles_key(repo: str) -> str:
+    """Rôles déjà écrits pour ce dépôt, par empreinte de fichier : partagés entre ses versions."""
+    return f"index/{slugify(repo)}/roles.json"
 
 
-def candidate_files(explorer: RepoExplorer) -> list[tuple[str, int]]:
+def candidate_files(explorer: RepoExplorer) -> list[str]:
     files = []
     for file in explorer.iter_files():
         rel = explorer.rel(file)
@@ -74,23 +92,225 @@ def candidate_files(explorer: RepoExplorer) -> list[tuple[str, int]]:
         if rel.lower().endswith(SKIP_SUFFIXES) or size == 0 or size > MAX_FILE_BYTES:
             continue
         if explorer.is_text(file):
-            files.append((rel, size))
+            files.append(rel)
     return sorted(files)
 
 
-def make_batches(files: list[tuple[str, int]]) -> list[list[str]]:
-    batches: list[list[str]] = []
-    current: list[str] = []
-    size = 0
-    for path, chars in files:
-        if current and (size + chars > BATCH_CHARS or len(current) >= BATCH_FILES):
-            batches.append(current)
-            current, size = [], 0
-        current.append(path)
-        size += chars
-    if current:
-        batches.append(current)
-    return batches
+# -- symboles -----------------------------------------------------------------
+
+
+def _kind(node_type: str) -> str:
+    for needle, label in _KINDS:
+        if needle in node_type:
+            return label
+    return "symbole"
+
+
+def _node_name(node) -> str:
+    for field in _NAME_FIELDS:
+        child = node.child_by_field_name(field)
+        if child is not None and child.end_byte - child.start_byte <= 120:
+            return child.text.decode("utf-8", errors="replace").split("\n")[0].strip()
+    return ""
+
+
+def _top_level_names(node) -> list[tuple[str, object]]:
+    """Constantes et composants déclarés au premier niveau (`X = ...`, `const X = ...`)."""
+    found = []
+    if node.type in ("lexical_declaration", "variable_declaration", "const_declaration", "var_declaration"):
+        for child in node.named_children:
+            if child.type in ("variable_declarator", "const_spec", "var_spec"):
+                name = _node_name(child)
+                if name:
+                    found.append((name, node))
+    elif node.type == "assignment" and node.parent is not None and node.parent.type != "assignment":
+        # Selon la version de la grammaire Python, l'affectation est ou non enveloppée
+        # dans un expression_statement : dans les deux cas, on la prend à son propre niveau.
+        left = node.child_by_field_name("left")
+        if left is not None and left.type == "identifier":
+            found.append((left.text.decode("utf-8", errors="replace"), node))
+    return found
+
+
+def code_symbols(source: bytes, language: str) -> tuple[list[dict], set[str]]:
+    """Symboles déclarés dans un fichier de code et identifiants qu'il emploie."""
+    from tree_sitter_language_pack import get_parser
+
+    tree = get_parser(language).parse(source)
+    symbols: list[dict] = []
+    idents: set[str] = set()
+
+    def add(name: str, kind: str, node) -> None:
+        if len(symbols) < MAX_SYMBOLS_PER_FILE:
+            symbols.append(
+                {"name": name, "kind": kind, "first": node.start_point[0] + 1, "last": node.end_point[0] + 1}
+            )
+
+    # Parcours itératif : la récursion Python déborde sur les fichiers profondément imbriqués.
+    stack = [(tree.root_node, "", 0, False)]
+    while stack:
+        node, parent, depth, in_body = stack.pop()
+        if node.type in _IDENT_TYPES:
+            idents.add(node.text.decode("utf-8", errors="replace"))
+            continue
+        prefix, child_in_body = parent, in_body
+        if not in_body:
+            if _DEF_RE.match(node.type):
+                name = _node_name(node)
+                if name:
+                    full = f"{parent}.{name}" if parent else name
+                    add(full, _kind(node.type), node)
+                    if any(word in node.type for word in _BODY_STOP):
+                        child_in_body = True
+                    else:
+                        prefix = full
+            elif depth <= 3:
+                for name, owner in _top_level_names(node):
+                    add(f"{parent}.{name}" if parent else name, "constante", owner)
+        for child in reversed(node.children):
+            stack.append((child, prefix, depth + 1, child_in_body))
+    symbols.sort(key=lambda s: (s["first"], -s["last"]))
+    return symbols, idents
+
+
+_MD_HEADING = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+_RST_UNDERLINE = re.compile(r"^([=\-~^\"'`#*+])\1{2,}\s*$")
+_CONFIG_KEY = {
+    ".toml": re.compile(r"^\[+([^\]]+)\]+\s*$"),
+    ".yml": re.compile(r"^([A-Za-z_][\w.-]*):"),
+    ".yaml": re.compile(r"^([A-Za-z_][\w.-]*):"),
+    ".json": re.compile(r'^ {0,2}"([^"]+)"\s*:'),
+    ".ini": re.compile(r"^\[([^\]]+)\]\s*$"),
+    ".cfg": re.compile(r"^\[([^\]]+)\]\s*$"),
+}
+
+
+def text_symbols(lines: list[str], suffix: str) -> list[dict]:
+    """Titres d'un document ou clés principales d'un fichier de configuration."""
+    marks: list[tuple[int, str, str]] = []
+    if suffix in (".md", ".mdx", ".markdown"):
+        fenced = False
+        for number, line in enumerate(lines, 1):
+            if line.lstrip().startswith("```"):
+                fenced = not fenced
+            match = None if fenced else _MD_HEADING.match(line)
+            if match:
+                marks.append((number, match.group(2)[:100], "titre"))
+    elif suffix in (".rst", ".txt"):
+        for number in range(1, len(lines)):
+            title = lines[number - 1].strip()
+            if title and _RST_UNDERLINE.match(lines[number]) and len(lines[number].strip()) >= len(title):
+                if not _RST_UNDERLINE.match(title):
+                    marks.append((number, title[:100], "titre"))
+    elif suffix in _CONFIG_KEY:
+        pattern = _CONFIG_KEY[suffix]
+        for number, line in enumerate(lines, 1):
+            match = pattern.match(line)
+            if match:
+                marks.append((number, match.group(1)[:100], "clé"))
+    symbols = []
+    for position, (first, name, kind) in enumerate(marks[:MAX_SYMBOLS_PER_FILE]):
+        last = marks[position + 1][0] - 1 if position + 1 < len(marks) else len(lines)
+        symbols.append({"name": name, "kind": kind, "first": first, "last": max(first, last)})
+    return symbols
+
+
+def scan_file(explorer: RepoExplorer, path: str) -> tuple[dict, set[str]]:
+    raw = explorer.resolve(path).read_bytes()
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    suffix = Path(path).suffix.lower()
+    symbols: list[dict] = []
+    idents: set[str] = set()
+    language = LANGUAGES.get(suffix)
+    if language:
+        try:
+            symbols, idents = code_symbols(raw, language)
+        except Exception:  # noqa: BLE001 - grammaire absente ou fichier illisible : pas de symboles
+            symbols, idents = [], set()
+    else:
+        symbols = text_symbols(lines, suffix)
+    head = [line.strip()[:140] for line in lines if line.strip()][:10]
+    entry = {
+        "path": path,
+        "lines": len(lines),
+        "sha": hashlib.sha256(raw).hexdigest()[:20],
+        "code": bool(language),
+        "symbols": symbols,
+        "head": head,
+        "role": "",
+        "used_by": [],
+        "rank": 0.0,
+    }
+    return entry, idents
+
+
+def scan_repo(explorer: RepoExplorer) -> list[dict]:
+    """Carte brute du dépôt : symboles, liens entre fichiers et rang, sans appel à un modèle."""
+    entries: list[dict] = []
+    idents: dict[str, set[str]] = {}
+    for path in candidate_files(explorer):
+        entry, names = scan_file(explorer, path)
+        entries.append(entry)
+        idents[path] = names
+    link_files(entries, idents)
+    return entries
+
+
+# -- liens entre fichiers ---------------------------------------------------
+
+
+def link_files(entries: list[dict], idents: dict[str, set[str]]) -> None:
+    """Relie les fichiers par les noms qu'ils emploient, puis classe fichiers et symboles.
+
+    Un fichier A « utilise » B s'il emploie un nom déclaré dans B. Un nom déclaré dans
+    plusieurs fichiers compte moins, et plus du tout au-delà de cinq : c'est une
+    approximation par les noms, pas une résolution des imports.
+    """
+    defined: dict[str, set[str]] = {}
+    for entry in entries:
+        if not entry["code"]:
+            continue
+        for symbol in entry["symbols"]:
+            short = symbol["name"].rsplit(".", 1)[-1]
+            if len(short) >= 3:
+                defined.setdefault(short, set()).add(entry["path"])
+
+    weights: dict[str, dict[str, float]] = {}  # source -> cible -> poids
+    referenced: dict[tuple[str, str], int] = {}  # (fichier, nom) -> nombre de fichiers qui l'emploient
+    for source, names in idents.items():
+        for name in names:
+            owners = defined.get(name)
+            if not owners or len(owners) > 5:
+                continue
+            for owner in owners:
+                if owner == source:
+                    continue
+                weights.setdefault(source, {})[owner] = weights.get(source, {}).get(owner, 0.0) + 1.0 / len(owners)
+                referenced[(owner, name)] = referenced.get((owner, name), 0) + 1
+
+    paths = [entry["path"] for entry in entries]
+    rank = dict.fromkeys(paths, 1.0 / max(1, len(paths)))
+    for _ in range(25):  # PageRank simple
+        nxt = dict.fromkeys(paths, 0.15 / max(1, len(paths)))
+        for source, targets in weights.items():
+            total = sum(targets.values())
+            for target, weight in targets.items():
+                nxt[target] += 0.85 * rank[source] * weight / total
+        rank = nxt
+
+    users: dict[str, list[tuple[float, str]]] = {}
+    for source, targets in weights.items():
+        for target, weight in targets.items():
+            users.setdefault(target, []).append((weight, source))
+    for entry in entries:
+        path = entry["path"]
+        entry["rank"] = round(rank[path] * len(paths), 4)
+        entry["used_by"] = [source for _, source in sorted(users.get(path, []), key=lambda u: (-u[0], u[1]))[:8]]
+        for symbol in entry["symbols"]:
+            symbol["refs"] = referenced.get((path, symbol["name"].rsplit(".", 1)[-1]), 0)
+
+
+# -- appels au modèle -----------------------------------------------------------
 
 
 def _complete(settings: Settings, model: str, system: str, user: str, max_tokens: int) -> tuple[str, dict]:
@@ -122,159 +342,126 @@ def parse_json(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
-_LINES_RE = re.compile(r"L?(\d+)(?:\s*[-–]\s*L?(\d+))?")
+def add_usage(total: dict, counts: dict) -> None:
+    for key, value in counts.items():
+        total[key] = total.get(key, 0) + value
 
 
-def _valid_lines(value, total: int) -> str:
-    match = _LINES_RE.fullmatch(str(value or "").strip())
-    if not match:
-        return ""
-    first, last = int(match.group(1)), int(match.group(2) or match.group(1))
-    if first < 1 or last < first or last > total:
-        return ""
-    return f"L{first}-L{last}" if last != first else f"L{first}"
+def _role_block(entry: dict) -> str:
+    names = ", ".join(s["name"] for s in top_symbols(entry, 15))
+    head = "\n".join(entry["head"])
+    return f'<fichier path="{entry["path"]}" lignes="{entry["lines"]}">\n{head}\nSymboles : {names or "(aucun)"}\n</fichier>'
 
 
-def clean_fiche(raw: dict, path: str, total_lines: int) -> dict:
-    """Normalise une fiche et retire les références de lignes hors du fichier."""
-    symbols = []
-    for item in (raw.get("symbols") or [])[:25]:
-        if isinstance(item, dict) and item.get("name"):
-            symbols.append(
-                {
-                    "name": str(item["name"])[:120],
-                    "kind": str(item.get("kind", ""))[:20],
-                    "lines": _valid_lines(item.get("lines"), total_lines),
-                    "summary": str(item.get("summary", ""))[:300],
-                }
-            )
-    notes = []
-    for item in (raw.get("notes") or [])[:10]:
-        if isinstance(item, dict) and item.get("text"):
-            notes.append({"text": str(item["text"])[:400], "lines": _valid_lines(item.get("lines"), total_lines)})
-    return {
-        "path": path,
-        "lines": total_lines,
-        "role": str(raw.get("role", ""))[:400],
-        "symbols": symbols,
-        "depends_on": [str(d)[:120] for d in (raw.get("depends_on") or [])[:30]],
-        "notes": notes,
-    }
-
-
-def _index_call(settings: Settings, explorer: RepoExplorer, paths: list[str]) -> tuple[dict[str, dict], dict]:
-    """Un appel au modèle pour un groupe de fichiers. Renvoie les fiches valides par chemin."""
-    blocks = []
-    totals: dict[str, int] = {}
-    for path in paths:
-        text = explorer.resolve(path).read_text(encoding="utf-8", errors="replace").splitlines()
-        totals[path] = len(text)
-        numbered = "\n".join(f"{n}: {line[:400]}" for n, line in enumerate(text, 1))
-        blocks.append(f'<fichier path="{path}">\n{numbered}\n</fichier>')
-    system = FICHES_SYSTEM.replace("{language}", settings.language)
-    text, usage = _complete(settings, settings.llm_model_index, system, "\n\n".join(blocks), 12000)
+def _roles_call(settings: Settings, batch: list[dict]) -> tuple[dict[str, str], dict]:
+    system = ROLES_SYSTEM.replace("{language}", settings.language)
+    text, usage = _complete(settings, settings.llm_model_index, system, "\n\n".join(map(_role_block, batch)), 4000)
     try:
-        raw = parse_json(text).get("fiches") or []
+        raw = parse_json(text).get("roles") or {}
     except (ValueError, json.JSONDecodeError):
-        raw = []  # réponse coupée ou mal formée : les fichiers seront repris un par un
-    fiches = {}
-    for item in raw:
-        path = str(item.get("path", "")).strip() if isinstance(item, dict) else ""
-        if path in totals:
-            fiche = clean_fiche(item, path, totals[path])
-            if fiche["role"]:
-                fiches[path] = fiche
-    return fiches, usage
+        raw = {}
+    known = {entry["path"] for entry in batch}
+    roles = {path: str(role).strip()[:300] for path, role in raw.items() if path in known and str(role).strip()}
+    return roles, usage
 
 
-def index_batch(settings: Settings, explorer: RepoExplorer, paths: list[str]) -> tuple[list[dict], dict]:
-    """Indexe un lot de fichiers. Les fichiers sans fiche valide sont repris un par un.
+def describe_files(settings: Settings, entries: list[dict], known_roles: dict[str, str]) -> dict:
+    """Donne un rôle à chaque fichier. `known_roles` (empreinte -> rôle) évite de refaire l'inchangé.
 
-    Renvoie seulement les fiches valides : un fichier absent du résultat n'a pas pu être indexé.
+    Renvoie la consommation et le nombre de fichiers décrits ou repris.
     """
-    fiches, usage = _index_call(settings, explorer, paths)
-    for path in [p for p in paths if p not in fiches]:
-        if len(paths) == 1:
-            break  # déjà tenté seul
-        single, counts = _index_call(settings, explorer, [path])
-        fiches.update(single)
-        usage = {k: usage[k] + counts[k] for k in usage}
-    return [fiches[p] for p in paths if p in fiches], usage
+    for entry in entries:
+        entry["role"] = known_roles.get(entry["sha"], "")
+    todo = [entry for entry in entries if not entry["role"]]
+    reused = len(entries) - len(todo)
+    batches = [todo[i : i + ROLE_BATCH_FILES] for i in range(0, len(todo), ROLE_BATCH_FILES)]
+    usage = {"inputTokens": 0, "outputTokens": 0}
+    calls = 0
+
+    def run(batch: list[dict]) -> tuple[dict[str, str], dict, int]:
+        roles, counts = _roles_call(settings, batch)
+        attempts = 1
+        missing = [entry for entry in batch if entry["path"] not in roles]
+        if missing and len(missing) < len(batch):  # réponse partielle : on redemande le reste une fois
+            more, extra = _roles_call(settings, missing)
+            roles.update(more)
+            add_usage(counts, extra)
+            attempts = 2
+        return roles, counts, attempts
+
+    if batches:
+        with ThreadPoolExecutor(max_workers=ROLE_WORKERS) as pool:
+            for batch, (roles, counts, attempts) in zip(batches, pool.map(run, batches)):
+                add_usage(usage, counts)
+                calls += attempts
+                for entry in batch:
+                    entry["role"] = roles.get(entry["path"], "")
+    for entry in entries:
+        if entry["role"]:
+            known_roles[entry["sha"]] = entry["role"]
+        else:  # le modèle n'a rien renvoyé : la première ligne du fichier sert de description
+            entry["role"] = (entry["head"][0] if entry["head"] else "")[:120]
+    return {"usage": usage, "calls": calls, "described": len(todo), "reused": reused}
 
 
-def catalog_entry(fiche: dict) -> dict:
-    return {
-        "path": fiche["path"],
-        "lines": fiche["lines"],
-        "role": fiche["role"],
-        "symbols": [s["name"] for s in fiche["symbols"][:12]],
-        "depends_on": fiche["depends_on"][:12],
-    }
+def build_overview(settings: Settings, repo: str, entries: list[dict]) -> tuple[str, dict]:
+    system = OVERVIEW_SYSTEM.replace("{language}", settings.language)
+    catalog = render_catalog(entries, max_chars=90_000)
+    return _complete(settings, settings.llm_model, system, f"Dépôt : {repo}\n\n{catalog}", 4000)
 
 
-def add_used_by(catalog: list[dict]) -> None:
-    """Déduit « utilisé par » en rapprochant les dépendances déclarées des chemins du dépôt."""
-    by_stem: dict[str, list[str]] = {}
-    for entry in catalog:
-        path = entry["path"]
-        dotted = re.sub(r"\.[^./]+$", "", path).replace("/", ".")
-        for key in {path, dotted, dotted.split(".", 1)[-1], dotted.rsplit(".", 1)[-1]}:
-            by_stem.setdefault(key, []).append(path)
-    used: dict[str, set[str]] = {}
-    for entry in catalog:
-        for dep in entry["depends_on"]:
-            dep = dep.strip().lstrip(".")
-            targets = by_stem.get(dep) or by_stem.get(dep.rsplit(".", 1)[-1]) or []
-            if len(targets) == 1 and targets[0] != entry["path"]:
-                used.setdefault(targets[0], set()).add(entry["path"])
-    for entry in catalog:
-        entry["used_by"] = sorted(used.get(entry["path"], []))[:15]
+# -- rendu ----------------------------------------------------------------------
 
 
-def render_catalog(catalog: list[dict], style: str = "full") -> str:
-    """`full` : rôle, symboles et « utilisé par ». `compact` : chemin et rôle seulement."""
+def top_symbols(entry: dict, limit: int) -> list[dict]:
+    """Les symboles les plus employés ailleurs d'abord, puis dans l'ordre du fichier."""
+    if limit <= 0:
+        return []
+    ranked = sorted(entry["symbols"], key=lambda s: (-s.get("refs", 0), s["name"].count("."), s["first"]))[:limit]
+    return sorted(ranked, key=lambda s: s["first"])
+
+
+def _span(symbol: dict) -> str:
+    return f"L{symbol['first']}" + (f"-L{symbol['last']}" if symbol["last"] != symbol["first"] else "")
+
+
+def _render(entries: list[dict], limits: dict[str, int]) -> str:
     lines = []
-    for entry in catalog:
+    for entry in entries:
         line = f"- {entry['path']} ({entry['lines']} lignes) : {entry['role']}"
-        if style == "compact":
-            lines.append(line)
-            continue
-        if entry["symbols"]:
-            line += f" Symboles : {', '.join(entry['symbols'])}."
-        if entry.get("used_by"):
-            line += f" Utilisé par : {', '.join(entry['used_by'][:6])}."
+        symbols = top_symbols(entry, limits[entry["path"]])
+        if symbols:
+            line += "\n    symboles : " + ", ".join(f"{s['name']} {_span(s)}" for s in symbols)
+            hidden = len(entry["symbols"]) - len(symbols)
+            if hidden > 0:
+                line += f" (+{hidden})"
+        if entry["used_by"] and limits[entry["path"]] > 0:
+            line += "\n    utilisé par : " + ", ".join(entry["used_by"][:5])
         lines.append(line)
     return "\n".join(lines)
 
 
-def render_fiche(fiche: dict) -> str:
-    lines = [f"### {fiche['path']} ({fiche['lines']} lignes)", fiche["role"]]
-    for symbol in fiche["symbols"]:
-        ref = f" [{fiche['path']}:{symbol['lines']}]" if symbol["lines"] else ""
-        lines.append(f"- {symbol['kind']} `{symbol['name']}`{ref} : {symbol['summary']}")
-    for note in fiche["notes"]:
-        ref = f" [{fiche['path']}:{note['lines']}]" if note["lines"] else ""
-        lines.append(f"- Note{ref} : {note['text']}")
-    if fiche["depends_on"]:
-        lines.append(f"- Dépend de : {', '.join(fiche['depends_on'])}")
+def render_catalog(entries: list[dict], max_chars: int = CATALOG_MAX_CHARS) -> str:
+    """Carte du dépôt pour le prompt. Les fichiers les mieux classés gardent le plus de symboles."""
+    order = sorted(entries, key=lambda e: -e["rank"])
+    third = max(1, len(order) // 3)
+    base = {e["path"]: (14 if i < third else 8 if i < 2 * third else 4) for i, e in enumerate(order)}
+    for factor in (1.0, 0.6, 0.35, 0.2, 0.1, 0.0):
+        limits = {path: int(count * factor) for path, count in base.items()}
+        text = _render(entries, limits)
+        if len(text) <= max_chars:
+            break
+    return text
+
+
+def render_symbols(entry: dict) -> str:
+    """Tous les symboles d'un fichier, pour l'outil `file_symbols`."""
+    lines = [f"# {entry['path']} ({entry['lines']} lignes) : {entry['role']}"]
+    for symbol in entry["symbols"]:
+        refs = f", employé par {symbol['refs']} fichiers" if symbol.get("refs") else ""
+        lines.append(f"- {symbol['kind']} {symbol['name']} [{entry['path']}:{_span(symbol)}]{refs}")
+    if not entry["symbols"]:
+        lines.append("(aucun symbole relevé : lis le fichier)")
+    if entry["used_by"]:
+        lines.append("Utilisé par : " + ", ".join(entry["used_by"]))
     return "\n".join(lines)
-
-
-def build_overview(settings: Settings, repo: str, catalog: list[dict]) -> tuple[str, dict]:
-    system = OVERVIEW_SYSTEM.replace("{language}", settings.language)
-    return _complete(settings, settings.llm_model, system, f"Dépôt : {repo}\n\n{render_catalog(catalog)}", 4000)
-
-
-def select_paths(settings: Settings, catalog: list[dict], title: str, instructions: str) -> tuple[list[str], dict]:
-    if settings.index_max_fiches <= 0:
-        return [], {}
-    limit = settings.index_max_fiches
-    system = SELECT_SYSTEM.format(max_selected=limit)
-    user = f"Section : « {title} »\nConsignes : {instructions or '(aucune)'}\n\nCatalogue :\n{render_catalog(catalog)}"
-    known = {entry["path"] for entry in catalog}
-    text, usage = _complete(settings, settings.llm_model_index, system, user, 1500)
-    try:
-        paths = [p for p in parse_json(text).get("paths", []) if p in known][:limit]
-    except (ValueError, json.JSONDecodeError):
-        paths = []
-    return paths, usage
