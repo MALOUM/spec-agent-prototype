@@ -10,7 +10,7 @@ from pathlib import Path
 from . import agent as agent_mod
 from . import index as index_mod
 from . import repopack
-from .citations import check_section
+from .citations import check_section, repair_paths
 from .config import Settings
 from .repo import RepoExplorer, download_github_zip, extract_zip
 from .storage import Storage, run_prefix
@@ -134,6 +134,8 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     if not draft.markdown:
         raise RuntimeError(f"Le modèle a renvoyé une section vide pour « {section['title']} »")
 
+    draft.markdown, repaired = repair_paths(draft.markdown, explorer)
+
     version = int(previous_meta.get("version", 0)) + 1
     if previous_md:
         storage.put_text(f"{prefix}/sections/history/{section_id}.v{version - 1}.md", previous_md)
@@ -148,6 +150,7 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         "continuations": draft.continuations,
         "selected_fiches": len(selected),
         "selection_usage": selection_usage,
+        "repaired_citations": repaired,
         "checks": check_section(draft.markdown, explorer),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
