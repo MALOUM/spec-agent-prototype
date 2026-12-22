@@ -162,7 +162,7 @@ Sur deux dépôts créés après septembre 2026, donc inconnus du modèle, avec 
 | Dépôt | Fichiers indexés | Durée | Rédaction | Index | Citations (invalides) | Citations exactes | Couverture |
 |---|---|---|---|---|---|---|---|
 | `GanymedeNil/Keypost` (Go et React) | 326 | 9 min, dont 7 min 30 d'index | environ 1,51 $ | environ 0,43 $ | 348 (0) | 47 sur 63 | 8 sur 10 |
-| `relai-ai/agent-eval-loop` (Python et Markdown) | 140 | environ 6 min | environ 1,34 $ | environ 0,27 $ | 373 (30, puis 3 après correction) | 36 sur 49 | 8 sur 10 |
+| `relai-ai/agent-eval-loop` (Python et Markdown) | 140 | environ 6 min | environ 1,34 $ | environ 0,27 $ | 373 (30, puis 0 après correction) | 36 sur 49 | 8 sur 10 |
 
 Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couverture est notée par Sonnet à partir du catalogue du dépôt. Défauts relevés : comptages incohérents d'une section à l'autre (« sept surfaces » puis quatre listées), frontend et contenus non-code moins couverts que le backend. Sur le second dépôt, une section citait 30 fichiers par leur seul nom : les chemins abrégés sont désormais complétés automatiquement quand un seul fichier correspond.
 
