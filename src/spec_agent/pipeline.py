@@ -9,8 +9,10 @@ from pathlib import Path
 
 from . import agent as agent_mod
 from . import index as index_mod
+from . import prompts as prompts_mod
 from . import repopack
 from . import review as review_mod
+from . import runctx
 from .citations import check_section, repair_paths
 from .config import Settings
 from .repo import RepoExplorer, download_github_zip, extract_zip
@@ -71,6 +73,8 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
         "sections": [s.to_dict() for s in parsed.sections],
         "overview": explorer.overview(),
         "source": source,
+        # Prompts figés pour tout le run : même préfixe pour toutes les sections, run reproductible.
+        "prompts": prompts_mod.store(settings).resolve_all(),
     }
     storage.put_json(f"{prefix}/plan.json", data)
     return data
@@ -123,16 +127,21 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     previous_meta = storage.get_json(meta_key) if storage.exists(meta_key) else {}
     previous_md = storage.get_text(md_key) if feedback and storage.exists(md_key) else ""
 
-    draft = agent_mod.write_section(
-        settings,
-        explorer,
-        outline=[s["title"] for s in plan_data["sections"]],
-        title=section["title"],
-        instructions=section["instructions"],
-        feedback=feedback,
-        previous_markdown=previous_md,
-        **common,
-    )
+    # Un run fige ses prompts à l'étape plan. Une régénération demandée par un relecteur prend
+    # les prompts courants : c'est le moyen d'essayer une consigne modifiée sur une section.
+    pinned = prompts_mod.store(settings).resolve_all() if feedback else plan_data.get("prompts") or {}
+    step = "régénération" if feedback else "rédaction"
+    with runctx.bind(run_id, step, section_id, common["repo"], pinned):
+        draft = agent_mod.write_section(
+            settings,
+            explorer,
+            outline=[s["title"] for s in plan_data["sections"]],
+            title=section["title"],
+            instructions=section["instructions"],
+            feedback=feedback,
+            previous_markdown=previous_md,
+            **common,
+        )
     if not draft.markdown:
         raise RuntimeError(f"Le modèle a renvoyé une section vide pour « {section['title']} »")
 
@@ -146,7 +155,8 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         "title": section["title"],
         "version": version,
         "feedback": feedback,
-        "model": settings.llm_model,
+        "model": settings.llm_model_label,
+        "prompt_versions": {name: item.get("version") for name, item in pinned.items()},
         "usage": draft.usage,
         "tool_calls": draft.tool_calls,
         "continuations": draft.continuations,
@@ -164,8 +174,13 @@ def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
 
     Une section déjà relue (reprise après un échec) n'est pas refaite.
     """
+    plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
+    with runctx.bind(run_id, "relecture", repo=plan_data["source"]["repo"], prompts=plan_data.get("prompts")):
+        return _review_run(settings, storage, run_id, plan_data)
+
+
+def _review_run(settings: Settings, storage: Storage, run_id: str, plan_data: dict) -> dict:
     prefix = run_prefix(run_id)
-    plan_data = storage.get_json(f"{prefix}/plan.json")
     explorer, common = agent_context(settings, storage, run_id, plan_data)
     sections = []
     for section in plan_data["sections"]:
@@ -185,8 +200,13 @@ def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
 
     # 1. Contrôles : citations de chaque section, cohérence de l'ensemble, diagrammes.
     with ThreadPoolExecutor(max_workers=4) as pool:
-        coherence = pool.submit(review_mod.find_contradictions, settings, sections)
-        verified = list(pool.map(lambda s: review_mod.verify_citations(settings, explorer, s["markdown"]), todo))
+        coherence = pool.submit(runctx.carry(lambda items: review_mod.find_contradictions(settings, items)), sections)
+
+        def verify(section: dict) -> tuple[list[dict], dict]:
+            with runctx.sub_step("relecture", section["id"]):
+                return review_mod.verify_citations(settings, explorer, section["markdown"])
+
+        verified = list(pool.map(runctx.carry(verify), todo))
         contradictions, coherence_usage = coherence.result()
     storage.put_json(f"{prefix}/review.json", {"contradictions": contradictions, "usage": coherence_usage})
 
@@ -218,13 +238,16 @@ def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
             "mermaid_checked": diagrams is not None,
         }
         if issues:
-            result = review_mod.correct_section(settings, explorer, common, section["title"], markdown, issues)
+            with runctx.sub_step("correction", section["id"]):
+                result = review_mod.correct_section(
+                    settings, explorer, common, section["title"], markdown, issues
+                )
             markdown, _ = repair_paths(review_mod.strip_uncertain_duplicates(result.pop("markdown")), explorer)
             review.update(result)
         return {"section": section, "markdown": markdown, "review": review}
 
     with ThreadPoolExecutor(max_workers=max(1, settings.worker_slots)) as pool:
-        results = list(pool.map(correct, zip(todo, verified)))
+        results = list(pool.map(runctx.carry(correct), zip(todo, verified)))
 
     for result in results:
         section, markdown, meta = result["section"], result["markdown"], result["section"]["meta"]
@@ -260,7 +283,7 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
     origin = f"`{repo_label}`" + (f" au commit `{sha[:12]}`" if sha else "")
     parts.append(
         f"> Générée automatiquement à partir de {origin} le "
-        f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC, modèle `{settings.llm_model}`. "
+        f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC, modèle `{settings.llm_model_label}`. "
         "Les références entre crochets renvoient aux fichiers et lignes du dépôt. "
         "Les passages marqués ⚠️ sont à vérifier par un humain."
     )
@@ -382,6 +405,12 @@ def build_index(settings: Settings, storage: Storage, run_id: str) -> dict:
     ipfx = context["index_prefix"]
     if storage.exists(f"{ipfx}/manifest.json"):
         return {"indexed": False, "reused": True}
+    repo = plan_data["source"]["repo"]
+    with runctx.bind(run_id, "index", repo=repo, prompts=plan_data.get("prompts")):
+        return _build_index(settings, storage, run_id, plan_data, ipfx)
+
+
+def _build_index(settings: Settings, storage: Storage, run_id: str, plan_data: dict, ipfx: str) -> dict:
     repo = plan_data["source"]["repo"]
     explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
     entries = index_mod.scan_repo(explorer)

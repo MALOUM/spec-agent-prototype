@@ -8,6 +8,8 @@ Agent qui lit un dépôt GitHub et rédige une **spécification technique détai
 - Stockage : S3 (RustFS en local, compatible S3). Le dépôt analysé y est déposé en **zip**.
 - Sortie : Markdown avec diagrammes **Mermaid**, **citations** des fichiers sources et **incertitudes** signalées.
 - Boucle humaine : relecture, puis régénération d'une section avec le retour du relecteur.
+- **Application web** : frontend React servi par nginx, API **FastAPI** (architecture en couches, injection par **Dishka**).
+- **Passerelle LiteLLM** devant les modèles, **Langfuse** pour les traces, les coûts et la gestion des prompts.
 
 Ce prototype tourne entièrement avec Docker Compose. La cible ECS n'est pas couverte ici.
 
@@ -16,29 +18,81 @@ Ce prototype tourne entièrement avec Docker Compose. La cible ECS n'est pas cou
 Prérequis : Docker avec Compose v2.
 
 ```bash
-cp .env.example .env        # renseigner LLM_MODEL et LLM_API_KEY
+cp .env.example .env        # renseigner LLM_MODEL, LLM_API_KEY et ADMIN_PASSWORD
 docker compose up -d --build
+```
+
+Ouvrez ensuite **http://localhost:8080** et connectez-vous avec `ADMIN_EMAIL` / `ADMIN_PASSWORD` (par défaut `admin@example.com` / `ChangeMoi-Spec-Agent-1`, à changer). Le premier démarrage télécharge une dizaine d'images et prend quelques minutes.
+
+La CLI reste disponible et passe par les mêmes workflows :
+
+```bash
 docker compose run --rm cli generate --repo pallets/itsdangerous
 ```
 
-La spec est écrite dans `out/<run_id>/spec.md`, avec un `report.json` (citations, incertitudes, tokens).
+Elle écrit la spec dans `out/<run_id>/spec.md`, avec un `report.json` (citations, incertitudes, tokens).
 
 Sous Linux, pour que les fichiers de `out/` vous appartiennent : `HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm cli …`.
 
 | Interface | Adresse | Identifiants |
 |---|---|---|
+| **Application** | http://localhost:8080 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` |
+| Langfuse (traces, coûts, prompts) | http://localhost:3000 | `admin@example.com` / `Admin123!!` |
+| LiteLLM (passerelle, `/ui`) | http://localhost:4000 | clé `LITELLM_MASTER_KEY` |
 | Hatchet (suivi des runs, reprises) | http://localhost:8888 | `admin@example.com` / `Admin123!!` |
 | Console S3 (RustFS) | http://localhost:9001 | `specagent` / `specagent-secret` |
 
 ### Tester sans clé de modèle
 
-Un faux modèle compatible OpenAI permet de vérifier tout le câblage (Hatchet, S3, outils de l'agent, citations, assemblage). Le texte produit n'a aucune valeur.
+Un faux modèle compatible OpenAI permet de vérifier tout le câblage (application, API, Hatchet, S3, LiteLLM, Langfuse, outils de l'agent, citations, assemblage). Le texte produit n'a aucune valeur. La passerelle LiteLLM est alors branchée sur ce faux modèle.
 
 ```bash
 LLM_MODEL=openai/mock LLM_API_KEY=mock LLM_API_BASE=http://mock-llm:8080/v1 \
   docker compose --profile mock up -d --build
 docker compose --profile mock run --rm cli generate --repo pallets/itsdangerous
+
+# Parcours complet par l'API : connexion, dépôt d'un zip, run, régénération, prompts, traces
+pip install httpx && python scripts/smoke.py http://localhost:8080 admin@example.com '<ADMIN_PASSWORD>'
 ```
+
+## Application web
+
+```
+navigateur ──► frontend (nginx, :8080) ──/api──► api (FastAPI) ──► Postgres (comptes, templates, runs)
+                                                     │  ├──────► S3 (zip du dépôt, sections, spec)
+                                                     │  └──────► Hatchet ──► worker (agents Strands)
+                                                     └─ prompts, traces ─► Langfuse ◄─ journal ─ LiteLLM ◄── worker
+```
+
+| Écran | Ce qu'on y fait |
+|---|---|
+| Spécifications | Liste des runs, état en direct |
+| Nouvelle spécification | Dépôt GitHub ou archive zip, template, langue |
+| Run | Suivi des six étapes, lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, historique avec comparaison, rapport, lien vers les traces |
+| Templates | Création et modification, avec aperçu du découpage en sections pendant la saisie |
+| Prompts | Les six prompts de l'agent, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
+| Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
+| Comptes, Mon compte | Création des comptes par un administrateur, rôles, mots de passe |
+
+### API (`backend/`)
+
+FastAPI en quatre couches : `domain` (entités et règles, sans dépendance), `application` (cas d'usage et ports), `infrastructure` (Postgres avec SQLAlchemy asynchrone et Alembic, S3, Hatchet, Langfuse, Argon2), `presentation` (routes, schémas, middlewares). Les dépendances sont assemblées par Dishka dans `ioc.py` ; les tests remplacent les adaptateurs par des doublures en mémoire.
+
+L'API ne charge pas le code du worker : elle déclenche les workflows Hatchet par leur nom et lit les résultats sur S3. `tests/test_api_contract.py` vérifie que les deux côtés restent d'accord.
+
+### Modèles : passerelle LiteLLM
+
+Le worker n'appelle que trois alias, `spec-writer`, `spec-indexer` et `spec-reviewer`, servis par le conteneur `litellm` (`litellm/config.yaml`). Les variables `LLM_MODEL`, `LLM_MODEL_INDEX`, `LLM_MODEL_REVIEW`, `LLM_API_KEY` et `LLM_API_BASE` du `.env` désignent désormais le modèle réel **derrière** chaque alias : la clé du fournisseur n'est connue que de la passerelle.
+
+### Observabilité
+
+- **Langfuse** : LiteLLM y journalise chaque appel. Les appels d'un run sont regroupés dans une session portant l'identifiant du run, avec une trace par section (`rédaction · <section>`, `relecture`, `correction · …`, `régénération · …`) et les versions de prompts employées. L'onglet Rapport d'un run y renvoie.
+- **API** : journaux JSON avec identifiant de requête (repris par nginx et renvoyé dans `X-Request-ID`), métriques Prometheus sur `/metrics` (accessible dans le réseau Docker seulement), sondes `/healthz` et `/readyz`.
+- **Hatchet** : détail des étapes et des reprises.
+
+### Gestion des prompts
+
+Les prompts vivent dans Langfuse, sous l'étiquette `production`. Au démarrage, le worker y publie ses prompts par défaut s'ils manquent. Un run fige les versions qu'il emploie à l'étape `plan` et les note dans les métadonnées de chaque section ; une régénération prend la version courante. Si Langfuse ne répond pas, le worker retombe sur les prompts du code.
 
 ## Commandes
 
@@ -214,15 +268,27 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 - Le code du dépôt analysé n'est **jamais exécuté** : les outils ne font que lire.
 - L'extraction du zip ignore les liens symboliques et refuse tout chemin sortant du dossier d'extraction. La taille de l'archive et le nombre de fichiers sont plafonnés.
 - Le worker tourne avec un utilisateur non root.
-- Les identifiants du `docker-compose.yml` (Hatchet, Postgres, S3) sont des valeurs de développement, à ne pas réutiliser ailleurs.
+- Application : pas d'inscription libre (les comptes sont créés par un administrateur), mots de passe hachés en Argon2id, session côté serveur dans un cookie `HttpOnly` et `SameSite=Strict`, jeton CSRF exigé sur toute écriture et contrôle de l'en-tête `Origin`, limitation des tentatives de connexion (API et nginx).
+- Frontend : politique de sécurité du contenu stricte (aucun script en ligne ni distant), aucun HTML brut injecté, le Markdown produit par le modèle est rendu sans HTML ni image distante, Mermaid en mode `strict`.
+- Seul le frontend est publié pour l'application ; l'API et ses métriques restent dans le réseau Docker. Les conteneurs `api` et `frontend` tournent sans privilèges, en lecture seule.
+- Les archives déposées sont lues sans être extraites côté API, avec une taille plafonnée (`MAX_UPLOAD_MB`).
+- Derrière HTTPS, mettre `COOKIE_SECURE=true`. Le compose publie en HTTP sur la machine locale : pour un autre usage, placer un terminateur TLS devant le frontend.
+- Les identifiants du `docker-compose.yml` (Hatchet, Postgres, S3, Langfuse, LiteLLM) sont des valeurs de développement, à ne pas réutiliser ailleurs.
 
 ## Configuration
 
 | Variable | Rôle | Défaut |
 |---|---|---|
-| `LLM_MODEL` | Identifiant LiteLLM du modèle | `anthropic/claude-sonnet-5-5` |
-| `LLM_API_KEY` | Clé du fournisseur ou du proxy LiteLLM | (vide) |
-| `LLM_API_BASE` | URL d'un proxy LiteLLM ou d'un endpoint compatible OpenAI | (vide) |
+| `LLM_MODEL` | Modèle réel derrière l'alias `spec-writer` | `anthropic/claude-sonnet-5-5` |
+| `LLM_API_KEY` | Clé du fournisseur, connue de la passerelle seulement | (vide) |
+| `LLM_API_BASE` | URL du fournisseur s'il n'est pas celui par défaut (OpenRouter, endpoint compatible OpenAI) | (vide) |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Premier compte administrateur, créé si la base est vide (12 caractères au moins) | `admin@example.com`, `ChangeMoi-Spec-Agent-1` |
+| `COOKIE_SECURE` | Cookie de session réservé à HTTPS | `false` |
+| `FRONTEND_PORT` | Port publié de l'application | `8080` |
+| `MAX_UPLOAD_MB` | Taille maximale d'une archive déposée | `200` |
+| `LITELLM_MASTER_KEY` | Clé de la passerelle LiteLLM | `sk-spec-agent-dev` |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Clés du projet Langfuse créé au démarrage | valeurs de développement |
+| `PROMPT_CACHE_STRATEGY` | Stratégie de cache de prompt à forcer (`anthropic`) ; vide : déduite du modèle | (vide) |
 | `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `16000` |
 | `GITHUB_TOKEN` | Token pour les repos privés | (vide) |
 | `SPEC_LANGUAGE` | Langue de rédaction | `français` |
@@ -235,13 +301,14 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `REVIEW_FIX_IMPRECISE` | Faire reprendre aussi les citations seulement imprécises | `false` |
 | `LLM_MODEL_REVIEW` | Modèle qui confronte les citations au code (vide : `LLM_MODEL_INDEX`) | (vide) |
 
-Pour passer par un proxy LiteLLM : `LLM_MODEL=openai/<alias du proxy>`, `LLM_API_BASE=http://<proxy>:4000`, `LLM_API_KEY=<clé virtuelle>`.
+Les autres variables (secrets de Langfuse, URL publiques des consoles) sont commentées dans `.env.example`.
 
 ## Développement
 
 ```bash
-pip install -e ".[dev]"
-pytest
+pip install -e ".[dev]" && pytest                                       # worker
+cd backend && pip install -e ".[dev]" && pytest && ruff check . && mypy  # API
+cd frontend && npm ci && npm run lint && npm test && npm run build      # frontend (npm run dev pour développer)
 ```
 
 | Fichier | Contenu |
@@ -256,15 +323,23 @@ pytest
 | `src/spec_agent/repo.py` | Téléchargement, extraction sûre, exploration du dépôt |
 | `src/spec_agent/citations.py` | Vérification des citations et des blocs Mermaid |
 | `src/spec_agent/template.py` | Découpage du template |
+| `src/spec_agent/prompts.py` | Prompts par défaut, lecture et publication dans Langfuse |
+| `src/spec_agent/runctx.py` | Contexte d'un run transmis aux traces |
 | `mock_llm/server.py` | Faux modèle pour les tests de câblage |
+| `backend/` | API FastAPI (voir « Application web ») |
+| `frontend/` | Application React (Vite, Tailwind) et configuration nginx |
+| `litellm/config.yaml` | Alias de modèles et journalisation vers Langfuse |
+| `scripts/smoke.py` | Parcours complet par l'API |
 
 ## Limites du prototype
 
-- Pas d'interface de relecture : la boucle humaine passe par la CLI.
+- Application : deux rôles seulement (administrateur, membre), tous les membres voient tous les runs ; pas de SSO ni de double authentification ; la limitation des tentatives de connexion est en mémoire (une seule instance d'API).
+- Non vérifié avec un vrai modèle depuis l'ajout de la passerelle : le cache de prompt à travers LiteLLM (régler `PROMPT_CACHE_STRATEGY=anthropic` s'il ne se déclenche pas) et le coût affiché par Langfuse.
+- Langfuse ajoute ClickHouse et Redis : compter environ 4 Go de mémoire pour la pile complète.
 - La carte relie les fichiers par les noms employés, sans résoudre les imports : deux fonctions de même nom dans deux fichiers se confondent en partie. Les langages sans grammaire déclarée dans `index.py` n'ont pas de symboles, seulement un rôle.
 - La relecture ne recontrôle pas ses propres corrections, et son contrôle des citations est fait par un petit modèle : c'est un filtre, pas une preuve.
 - L'image embarque environ 180 Mo de grammaires tree-sitter et 60 Mo pour l'analyseur Mermaid.
-- Hatchet Lite et RustFS conviennent au développement, pas à la production.
+- Hatchet Lite, RustFS et les secrets par défaut conviennent au développement, pas à la production.
 - Le cache de prompt dure environ 5 minutes : une régénération tardive réécrit le cache.
 
 Tout remettre à zéro : `docker compose --profile mock down -v`.

@@ -1,0 +1,213 @@
+"""Doubles en mémoire des services externes (Hatchet, S3, Langfuse, LiteLLM)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from dishka import Provider, Scope, provide
+
+from spec_api.application.ports import (
+    ArtifactStore,
+    HealthProbe,
+    ModelCatalog,
+    PromptRegistry,
+    RepoArchive,
+    ServiceHealth,
+    TraceStore,
+    TraceSummary,
+    WorkflowEngine,
+    WorkflowState,
+    WorkflowTask,
+)
+from spec_api.domain.errors import NotFoundError, UpstreamError
+from spec_api.domain.prompts import PromptSummary, PromptVersion
+from spec_api.domain.runs import STEPS, RunStatus
+from spec_api.infrastructure.s3 import ZipRepoArchive
+from spec_api.infrastructure.settings import Settings
+
+
+class InMemoryStore:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    async def put_text(self, key: str, text: str, content_type: str = "") -> None:
+        self.objects[key] = text.encode()
+
+    def put_json_now(self, key: str, value: Any) -> None:
+        self.objects[key] = json.dumps(value).encode()
+
+    async def get_text(self, key: str) -> str | None:
+        data = self.objects.get(key)
+        return data.decode() if data is not None else None
+
+    async def get_json(self, key: str) -> Any | None:
+        text = await self.get_text(key)
+        return json.loads(text) if text is not None else None
+
+    async def exists(self, key: str) -> bool:
+        return key in self.objects
+
+    async def list_keys(self, prefix: str) -> list[str]:
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
+    async def upload_file(self, key: str, path: Path) -> None:
+        self.objects[key] = path.read_bytes()
+
+    async def download_file(self, key: str, path: Path) -> None:
+        if key not in self.objects:
+            raise NotFoundError("absent")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.objects[key])
+
+    async def delete_prefix(self, prefix: str) -> None:
+        for key in [k for k in self.objects if k.startswith(prefix)]:
+            del self.objects[key]
+
+
+class FakeEngine:
+    def __init__(self) -> None:
+        self.started: list[dict[str, Any]] = []
+        self.states: dict[str, WorkflowState] = {}
+        self.cancelled: list[str] = []
+        self.down = False
+
+    def _start(self, kind: str, payload: dict[str, Any]) -> str:
+        if self.down:
+            raise UpstreamError("Hatchet injoignable")
+        workflow_id = f"wf-{len(self.started) + 1}"
+        self.started.append({"kind": kind, "id": workflow_id, **payload})
+        self.states[workflow_id] = WorkflowState(status=RunStatus.QUEUED, tasks=[])
+        return workflow_id
+
+    async def start_generation(self, **payload: Any) -> str:
+        return self._start("generate", payload)
+
+    async def start_regeneration(self, **payload: Any) -> str:
+        return self._start("regenerate", payload)
+
+    async def get_state(self, workflow_run_id: str) -> WorkflowState:
+        if self.down:
+            raise UpstreamError("Hatchet injoignable")
+        return self.states[workflow_run_id]
+
+    async def cancel(self, workflow_run_id: str) -> None:
+        self.cancelled.append(workflow_run_id)
+
+    def advance(self, workflow_id: str, *, done: int, status: RunStatus, error: str = "") -> None:
+        """Marque les `done` premières étapes terminées, la suivante en cours (ou en échec)."""
+        tasks = [WorkflowTask(name=name, status=RunStatus.COMPLETED) for name, _ in STEPS[:done]]
+        if done < len(STEPS) and status is not RunStatus.COMPLETED:
+            current = RunStatus.FAILED if status is RunStatus.FAILED else RunStatus.RUNNING
+            tasks.append(WorkflowTask(name=STEPS[done][0], status=current, error=error))
+        self.states[workflow_id] = WorkflowState(status=status, tasks=tasks, error=error)
+
+
+class FakeLangfuse:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.prompts: dict[str, list[PromptVersion]] = {
+            "spec-section-system": [
+                PromptVersion(
+                    name="spec-section-system",
+                    version=1,
+                    text="Tu rédiges en {{language}}.",
+                    labels=["production", "latest"],
+                    description="Consignes du rédacteur",
+                    variables=["language"],
+                    versions=[1],
+                )
+            ]
+        }
+
+    async def all(self) -> list[PromptSummary]:
+        return [
+            PromptSummary(
+                name=name,
+                description=versions[-1].description,
+                variables=versions[-1].variables,
+                latest_version=versions[-1].version,
+                labels=versions[-1].labels,
+                updated_at=None,
+            )
+            for name, versions in self.prompts.items()
+        ]
+
+    async def get(self, name: str, version: int | None = None) -> PromptVersion:
+        versions = self.prompts.get(name)
+        if not versions:
+            raise NotFoundError("Prompt introuvable dans Langfuse.")
+        found = next((v for v in versions if v.version == version), None) if version else versions[-1]
+        if found is None:
+            raise NotFoundError("Version introuvable.")
+        return replace(found, versions=[v.version for v in reversed(versions)])
+
+    async def publish(self, current: PromptVersion, text: str, commit_message: str) -> PromptVersion:
+        versions = self.prompts[current.name]
+        versions.append(
+            replace(current, version=versions[-1].version + 1, text=text, commit_message=commit_message)
+        )
+        return await self.get(current.name)
+
+    def prompt_url(self, name: str) -> str:
+        return f"http://langfuse.test/prompts/{name}"
+
+    async def run_summary(self, run_id: str) -> TraceSummary | None:
+        return TraceSummary(traces=3, total_cost_usd=0.42, url=f"http://langfuse.test/sessions/{run_id}")
+
+
+class FakeProbe:
+    async def check(self) -> ServiceHealth:
+        return ServiceHealth(name="database", label="Base de données", ok=True, detail="ok", latency_ms=1)
+
+
+class FakeCatalog:
+    async def list_models(self) -> list[str]:
+        return ["spec-writer", "spec-indexer"]
+
+
+class Fakes:
+    def __init__(self) -> None:
+        self.store = InMemoryStore()
+        self.engine = FakeEngine()
+        self.langfuse = FakeLangfuse()
+
+
+class FakeGatewayProvider(Provider):
+    scope = Scope.APP
+
+    def __init__(self, fakes: Fakes) -> None:
+        super().__init__()
+        self._fakes = fakes
+
+    @provide
+    def store(self) -> ArtifactStore:
+        return self._fakes.store
+
+    @provide
+    def archive(self, store: ArtifactStore, settings: Settings) -> RepoArchive:
+        return ZipRepoArchive(store, settings.cache_dir)
+
+    @provide
+    def engine(self) -> WorkflowEngine:
+        return self._fakes.engine
+
+    @provide
+    def prompts(self) -> PromptRegistry:
+        return self._fakes.langfuse
+
+    @provide
+    def traces(self) -> TraceStore:
+        return self._fakes.langfuse
+
+    @provide
+    def models(self) -> ModelCatalog:
+        return FakeCatalog()
+
+    @provide
+    def probes(self) -> Sequence[HealthProbe]:
+        return [FakeProbe()]

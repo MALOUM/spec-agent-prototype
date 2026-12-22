@@ -11,37 +11,10 @@ from strands.models.litellm import LiteLLMModel
 from strands.models.model import CacheConfig
 from strands.types.exceptions import MaxTokensReachedException
 
+from . import prompts, runctx
 from .config import Settings
 from .index import render_symbols
 from .repo import RepoExplorer
-
-SYSTEM_PROMPT = """Tu es un architecte logiciel senior. Tu rédiges UNE section d'une \
-spécification technique détaillée à partir du code source d'un dépôt, que tu explores \
-avec tes outils (lecture seule).
-
-Méthode
-- Explore avant d'écrire : repère les fichiers utiles (list_dir, find_files, search_code) \
-puis lis-les (read_file). Ne te fie jamais au seul nom d'un fichier.
-- N'affirme que ce que tu as lu dans le dépôt. N'invente ni fichier, ni fonction, ni comportement.
-
-Règles de rédaction
-- Langue de rédaction : {language}.
-- Réponds uniquement avec le contenu Markdown de la section, sans le titre de la section \
-(il est ajouté automatiquement) et sans phrase d'introduction du type « Voici la section ».
-- Sous-titres à partir du niveau 3 (###).
-- Chaque affirmation technique porte une citation de la forme [chemin/fichier.ext:L10-L42] \
-(chemin relatif à la racine du dépôt, numéros de lignes tels qu'affichés par read_file). \
-Ne cite que des lignes que tu as réellement lues. Respecte ce format à la lettre, préfixe L \
-compris, une seule plage par paire de crochets.
-- Quand une information est absente, ambiguë ou déduite sans preuve directe, signale-le \
-sur une ligne dédiée : `> ⚠️ **Incertain** : <ce qui manque ou ce qui est supposé>`.
-- Les diagrammes sont en Mermaid, dans un bloc ```mermaid, avec une syntaxe valide \
-(identifiants de nœuds sans espaces ni accents, libellés entre guillemets doubles).
-- Sois précis et concret : noms de modules, de classes, de fonctions, de variables \
-d'environnement, formats de données.
-- Vise une section dense de 150 lignes au plus : va à l'essentiel, sans recopier de longs \
-extraits de code.
-"""
 
 # Bloc commun à toutes les sections d'un run : placé dans le prompt système, il forme avec
 # les consignes un préfixe identique d'une section à l'autre, donc lisible depuis le cache.
@@ -121,19 +94,25 @@ class SectionDraft:
     continuations: int = 0
 
 
-def build_model(settings: Settings) -> LiteLLMModel:
+def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
     client_args: dict = {}
     if settings.llm_api_key:
         client_args["api_key"] = settings.llm_api_key
     if settings.llm_api_base:
         client_args["api_base"] = settings.llm_api_base
     config: dict = {"model_id": settings.llm_model, "params": {"max_tokens": settings.llm_max_tokens}}
+    metadata = runctx.llm_metadata(generation) if settings.llm_trace_metadata else {}
+    if metadata:
+        # Derrière le proxy LiteLLM : range l'appel dans la session et la trace Langfuse du run.
+        config["params"]["extra_body"] = {"metadata": metadata}
     if settings.prompt_cache:
         # Strands pose les points de cache (outils, prompt système, conversation) quand le
         # modèle les accepte, et ne fait rien sinon.
         # Derrière une passerelle (OpenRouter, proxy LiteLLM), "auto" ne reconnaît pas le
         # modèle : pour Claude on demande explicitement les points de cache au format Anthropic.
-        strategy = "anthropic" if "claude" in settings.llm_model.lower() else "auto"
+        # PROMPT_CACHE_STRATEGY tranche quand le nom du modèle n'est qu'un alias du proxy.
+        names = f"{settings.llm_model} {settings.llm_model_label}".lower()
+        strategy = settings.prompt_cache_strategy or ("anthropic" if "claude" in names else "auto")
         config["cache_config"] = CacheConfig(strategy=strategy)
     return LiteLLMModel(client_args=client_args, **config)
 
@@ -252,7 +231,7 @@ def build_system_prompt(
         extensions=", ".join(f"{ext} ({n})" for ext, n in overview.get("top_extensions", [])),
         body=body,
     )
-    return [{"text": SYSTEM_PROMPT.format(language=language)}, {"text": context}]
+    return [{"text": prompts.render(prompts.SECTION_SYSTEM, language=language)}, {"text": context}]
 
 
 def _last_assistant_text(agent: Agent) -> str:
@@ -295,10 +274,11 @@ def make_agent(
     repo_pack: str = "",
     code_only: bool = False,
     index_entries: list[dict] | None = None,
+    generation: str = "rédaction",
 ) -> Agent:
     """Agent de rédaction. Le relecteur le réutilise : même préfixe de prompt, donc même cache."""
     return Agent(
-        model=build_model(settings),
+        model=build_model(settings, generation),
         tools=build_tools(explorer, index_entries),
         system_prompt=build_system_prompt(
             language=language,

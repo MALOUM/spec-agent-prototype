@@ -1,0 +1,36 @@
+# Passerelle LiteLLM : tous les appels au modèle de l'agent passent par ici.
+#
+# Le worker ne connaît que trois alias, un par usage. Le vrai modèle derrière chacun se règle dans
+# `.env` (LLM_MODEL, LLM_MODEL_INDEX, LLM_MODEL_REVIEW) sans toucher au code. La clé du fournisseur
+# reste dans ce service : le worker n'a que la clé du proxy.
+model_list:
+  - model_name: spec-writer # rédaction des sections, cohérence, vue d'ensemble
+    litellm_params:
+      model: os.environ/UPSTREAM_MODEL_WRITER
+      api_key: os.environ/UPSTREAM_API_KEY
+      api_base: os.environ/UPSTREAM_API_BASE
+  - model_name: spec-indexer # un rôle par fichier (gros dépôts)
+    litellm_params:
+      model: os.environ/UPSTREAM_MODEL_INDEXER
+      api_key: os.environ/UPSTREAM_API_KEY
+      api_base: os.environ/UPSTREAM_API_BASE
+  - model_name: spec-reviewer # contrôle des citations
+    litellm_params:
+      model: os.environ/UPSTREAM_MODEL_REVIEWER
+      api_key: os.environ/UPSTREAM_API_KEY
+      api_base: os.environ/UPSTREAM_API_BASE
+
+litellm_settings:
+  # Chaque appel, réussi ou non, est envoyé à Langfuse (LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY,
+  # LANGFUSE_SECRET_KEY). Le worker joint à chaque requête la session (le run), la trace (la tâche)
+  # et des étiquettes.
+  success_callback: ["langfuse"]
+  failure_callback: ["langfuse"]
+  # Sans cela, chaque trace reçoit aussi une étiquette « User-Agent: … » sans intérêt ici.
+  disable_add_user_agent_to_request_tags: true
+  # Un échec est rejoué par Hatchet au niveau de la tâche : pas de double reprise ici.
+  num_retries: 0
+  request_timeout: 900
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

@@ -12,12 +12,22 @@ x-app-env: &app-env
   AWS_ACCESS_KEY_ID: specagent
   AWS_SECRET_ACCESS_KEY: specagent-secret
   AWS_REGION: us-east-1
-  # Modèle via LiteLLM
-  LLM_MODEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
-  LLM_MODEL_INDEX: ${LLM_MODEL_INDEX:-}
-  LLM_API_KEY: ${LLM_API_KEY:-}
-  LLM_API_BASE: ${LLM_API_BASE:-}
+  # Modèles : le worker appelle le proxy LiteLLM par alias. Le vrai modèle et la clé du
+  # fournisseur sont réglés dans .env et ne sont connus que du service `litellm`.
+  LLM_MODEL: openai/spec-writer
+  LLM_MODEL_INDEX: openai/spec-indexer
+  LLM_MODEL_REVIEW: openai/spec-reviewer
+  LLM_MODEL_LABEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
+  LLM_API_BASE: http://litellm:4000/v1
+  LLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-spec-agent-dev}
   LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-16000}
+  # Traces : chaque appel porte le run (session), la tâche (trace) et des étiquettes.
+  LLM_TRACE_METADATA: "true"
+  PROMPT_CACHE_STRATEGY: ${PROMPT_CACHE_STRATEGY:-}
+  # Prompts gérés dans Langfuse (repli sur les textes du code si Langfuse ne répond pas).
+  LANGFUSE_HOST: http://langfuse-web:3000
+  LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-spec-agent-dev}
+  LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-spec-agent-dev}
   GITHUB_TOKEN: ${GITHUB_TOKEN:-}
   SPEC_LANGUAGE: ${SPEC_LANGUAGE:-français}
   WORKER_SLOTS: ${WORKER_SLOTS:-4}
@@ -26,7 +36,6 @@ x-app-env: &app-env
   INDEX_ENABLED: ${INDEX_ENABLED:-true}
   REVIEW_ENABLED: ${REVIEW_ENABLED:-true}
   REVIEW_FIX_IMPRECISE: ${REVIEW_FIX_IMPRECISE:-false}
-  LLM_MODEL_REVIEW: ${LLM_MODEL_REVIEW:-}
   # LiteLLM : table des prix embarquée, pas de téléchargement au démarrage
   LITELLM_LOCAL_MODEL_COST_MAP: "True"
 
@@ -42,6 +51,54 @@ x-hatchet-env: &hatchet-env
   # Local uniquement : tout compte créé est considéré comme vérifié.
   SERVER_AUTH_SET_EMAIL_VERIFIED: "t"
   SERVER_INTERNAL_CLIENT_INTERNAL_GRPC_BROADCAST_ADDRESS: localhost:7077
+
+# Langfuse (traces et prompts) : valeurs de développement, à changer hors du poste local.
+x-langfuse-env: &langfuse-env
+  DATABASE_URL: postgresql://langfuse:langfuse@postgres:5432/langfuse
+  SALT: ${LANGFUSE_SALT:-spec-agent-dev-salt}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+  NEXTAUTH_URL: ${LANGFUSE_PUBLIC_URL:-http://localhost:3000}
+  NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-spec-agent-dev-nextauth-secret}
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: spec-agent-redis
+  # Les événements passent par le même S3 que l'agent, dans un bucket à part.
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: specagent
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: specagent-secret
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://s3:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: specagent
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: specagent-secret
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://s3:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+  # Organisation, projet, clés d'API et compte créés au premier démarrage.
+  LANGFUSE_INIT_ORG_ID: spec-agent
+  LANGFUSE_INIT_ORG_NAME: Spec Agent
+  LANGFUSE_INIT_PROJECT_ID: spec-agent
+  LANGFUSE_INIT_PROJECT_NAME: Spec Agent
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-spec-agent-dev}
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-spec-agent-dev}
+  LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_ADMIN_EMAIL:-admin@example.com}
+  LANGFUSE_INIT_USER_NAME: Admin
+  LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_ADMIN_PASSWORD:-Admin123!!}
+
+# Durcissement commun aux conteneurs de l'application.
+x-hardened: &hardened
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
 
 services:
   postgres:
@@ -108,14 +165,192 @@ services:
     volumes:
       - s3_data:/data
 
+  # Crée les bases de l'API, de LiteLLM et de Langfuse dans le Postgres partagé (rejouable).
+  db-init:
+    image: postgres:15.6
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: hatchet
+      POSTGRES_PASSWORD: hatchet
+      POSTGRES_DB: hatchet
+    entrypoint: ["/bin/sh", "/db-init.sh"]
+    volumes:
+      - ./docker/db-init.sh:/db-init.sh:ro
+
+  # Crée les buckets S3 de l'agent et de Langfuse (rejouable).
+  s3-init:
+    build: .
+    image: spec-agent:local
+    depends_on:
+      s3:
+        condition: service_started
+    environment: *app-env
+    entrypoint: ["python", "/s3-init.py", "spec-agent", "langfuse"]
+    volumes:
+      - ./docker/s3-init.py:/s3-init.py:ro
+
+  # --- Passerelle des modèles ------------------------------------------------------
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-spec-agent-dev}
+      DATABASE_URL: postgresql://litellm:litellm@postgres:5432/litellm
+      UPSTREAM_MODEL_WRITER: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
+      UPSTREAM_MODEL_INDEXER: ${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
+      UPSTREAM_MODEL_REVIEWER: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
+      UPSTREAM_API_KEY: ${LLM_API_KEY:-}
+      UPSTREAM_API_BASE: ${LLM_API_BASE:-}
+      LANGFUSE_HOST: http://langfuse-web:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-spec-agent-dev}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-spec-agent-dev}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    ports:
+      - "4000:4000" # API compatible OpenAI et interface d'administration (/ui)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # --- Langfuse : traces des appels au modèle et gestion des prompts -----------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "spec-agent-redis", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "spec-agent-redis", "--no-auth-warning", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    depends_on: &langfuse-depends
+      db-init:
+        condition: service_completed_successfully
+      s3-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *langfuse-env
+    restart: unless-stopped
+
+  langfuse-web:
+    image: langfuse/langfuse:3
+    depends_on: *langfuse-depends
+    environment: *langfuse-env
+    ports:
+      - "3000:3000" # interface : admin@example.com / Admin123!!
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://$(hostname):3000/api/public/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # --- Application web ---------------------------------------------------------------
+  # L'API n'est pas publiée sur l'hôte : seul le frontend (nginx) y accède.
+  api:
+    <<: *hardened
+    build: ./backend
+    image: spec-agent-api:local
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      hatchet-token:
+        condition: service_completed_successfully
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+asyncpg://specagent:specagent@postgres:5432/specagent
+      # Premier compte administrateur, créé si la base n'en contient aucun. À changer dans .env.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-ChangeMoi-Spec-Agent-1}
+      # true dès que l'application est servie en HTTPS.
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
+      HATCHET_CLIENT_TOKEN_FILE: /shared/hatchet-token
+      HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
+      HATCHET_CLIENT_SERVER_URL: http://hatchet-lite:8888
+      HATCHET_CLIENT_TLS_STRATEGY: none
+      S3_ENDPOINT_URL: http://s3:9000
+      S3_BUCKET: spec-agent
+      AWS_ACCESS_KEY_ID: specagent
+      AWS_SECRET_ACCESS_KEY: specagent-secret
+      AWS_REGION: us-east-1
+      LANGFUSE_HOST: http://langfuse-web:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-spec-agent-dev}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-spec-agent-dev}
+      LANGFUSE_PROJECT_ID: spec-agent
+      LITELLM_BASE_URL: http://litellm:4000
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-spec-agent-dev}
+      # Adresses vues depuis le navigateur, pour les liens de l'interface.
+      HATCHET_PUBLIC_URL: ${HATCHET_PUBLIC_URL:-http://localhost:8888}
+      LANGFUSE_PUBLIC_URL: ${LANGFUSE_PUBLIC_URL:-http://localhost:3000}
+      LITELLM_PUBLIC_URL: ${LITELLM_PUBLIC_URL:-http://localhost:4000}
+      S3_CONSOLE_PUBLIC_URL: ${S3_CONSOLE_PUBLIC_URL:-http://localhost:9001}
+    volumes:
+      - shared:/shared:ro
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+
+  frontend:
+    <<: *hardened
+    build: ./frontend
+    image: spec-agent-frontend:local
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080" # l'application : http://localhost:8080
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+
   worker:
     build: .
     image: spec-agent:local
     depends_on:
       hatchet-token:
         condition: service_completed_successfully
-      s3:
-        condition: service_started
+      s3-init:
+        condition: service_completed_successfully
+      litellm:
+        condition: service_healthy
     environment: *app-env
     volumes:
       - shared:/shared:ro
@@ -151,3 +386,5 @@ volumes:
   shared:
   s3_data:
   work:
+  clickhouse_data:
+  clickhouse_logs:

@@ -83,7 +83,7 @@ def test_links_between_files(explorer):
 def test_roles_are_batched_and_reused(explorer, monkeypatch):
     calls = []
 
-    def fake_complete(settings, model, system, user, max_tokens):
+    def fake_complete(settings, model, system, user, max_tokens, generation=""):
         import re
 
         paths = re.findall(r'<fichier path="([^"]+)"', user)

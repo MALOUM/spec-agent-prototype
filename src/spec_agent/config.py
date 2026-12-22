@@ -32,6 +32,16 @@ class Settings:
     review_enabled: bool
     review_fix_imprecise: bool
     llm_model_review: str
+    # Nom du modèle affiché dans la spec (derrière un proxy, `llm_model` n'est qu'un alias).
+    llm_model_label: str = ""
+    # "anthropic" force les points de cache au format Anthropic, "auto" laisse Strands décider.
+    prompt_cache_strategy: str = ""
+    # Joindre aux appels les champs de traçage lus par le proxy LiteLLM (session, trace, étiquettes).
+    llm_trace_metadata: bool = False
+    langfuse_host: str = ""
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    prompt_cache_ttl_s: float = 60.0
 
 
 def load_settings() -> Settings:
@@ -55,6 +65,13 @@ def load_settings() -> Settings:
         review_enabled=_env("REVIEW_ENABLED", "true").lower() not in ("0", "false", "no"),
         review_fix_imprecise=_env("REVIEW_FIX_IMPRECISE", "false").lower() in ("1", "true", "yes"),
         llm_model_review=_env("LLM_MODEL_REVIEW") or _env("LLM_MODEL_INDEX") or model,
+        llm_model_label=_env("LLM_MODEL_LABEL") or model,
+        prompt_cache_strategy=_env("PROMPT_CACHE_STRATEGY").lower(),
+        llm_trace_metadata=_env("LLM_TRACE_METADATA", "false").lower() in ("1", "true", "yes"),
+        langfuse_host=_env("LANGFUSE_HOST"),
+        langfuse_public_key=_env("LANGFUSE_PUBLIC_KEY"),
+        langfuse_secret_key=_env("LANGFUSE_SECRET_KEY"),
+        prompt_cache_ttl_s=float(_env("PROMPT_CACHE_TTL_S", "60")),
     )
 
 

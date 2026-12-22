@@ -1,0 +1,18 @@
+proxy_pass $api_upstream;
+proxy_http_version 1.1;
+proxy_set_header Host $http_host;
+proxy_set_header Connection "";
+# L'adresse du client est celle que nginx voit : un en-tête X-Forwarded-For fourni par le client
+# est écrasé, il ne peut pas servir à contourner la limitation des tentatives de connexion.
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Host "";
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Request-ID $request_id;
+# Les archives sont transmises au fil de l'eau, sans copie sur le disque de nginx.
+proxy_request_buffering off;
+proxy_connect_timeout 5s;
+proxy_read_timeout 120s;
+proxy_send_timeout 120s;
+# La réponse de l'API ne doit jamais être mise en cache par un intermédiaire.
+add_header Cache-Control "no-store" always;

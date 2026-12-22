@@ -36,7 +36,7 @@ def test_claims_and_excerpt(explorer):
 def test_verify_citations_skips_invalid_and_survives_bad_answers(explorer, monkeypatch):
     seen = []
 
-    def fake_complete(settings, model, system, user, max_tokens):
+    def fake_complete(settings, model, system, user, max_tokens, generation=""):
         seen.append(user)
         items = [
             {"id": 0, "verdict": "oui", "raison": "", "lignes": "L3"},

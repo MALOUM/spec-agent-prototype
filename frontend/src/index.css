@@ -1,0 +1,166 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  /* Surfaces et texte : deux thèmes, mêmes noms. */
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 1px rgb(15 23 42 / 0.03);
+  --shadow-pop: 0 12px 32px -8px rgb(15 23 42 / 0.25), 0 4px 10px -4px rgb(15 23 42 / 0.12);
+
+  --animate-rise: rise 0.25s ease-out both;
+  --animate-fade: fade 0.2s ease-out both;
+  --animate-slide: slide 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes slide {
+    from { opacity: 0; transform: translateX(24px); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+:root {
+  --canvas: #f6f7f9;
+  --surface: #ffffff;
+  --raised: #f1f3f6;
+  --line: #e3e6ec;
+  --ink: #111827;
+  --muted: #4b5567;
+  --faint: #8590a2;
+  --accent: #4f46e5;
+  --accent-strong: #4338ca;
+  --accent-soft: #eef0fe;
+  --on-accent: #ffffff;
+  --ok: #047857;
+  --ok-soft: #e3f6ee;
+  --warn: #a15c07;
+  --warn-soft: #fdf1d8;
+  --bad: #b42318;
+  --bad-soft: #fde8e6;
+  --info: #0b63c4;
+  --info-soft: #e4f0fd;
+  color-scheme: light;
+}
+
+.dark {
+  --canvas: #0b0d12;
+  --surface: #12151c;
+  --raised: #1a1e27;
+  --line: #262b37;
+  --ink: #eceef3;
+  --muted: #a7afbf;
+  --faint: #6f7889;
+  --accent: #818cf8;
+  --accent-strong: #a5b4fc;
+  --accent-soft: #1c2040;
+  --on-accent: #0b0d12;
+  --ok: #4ade80;
+  --ok-soft: #10281c;
+  --warn: #fbbf24;
+  --warn-soft: #2d2410;
+  --bad: #f87171;
+  --bad-soft: #321414;
+  --info: #60a5fa;
+  --info-soft: #11233b;
+  color-scheme: dark;
+}
+
+@layer base {
+  html {
+    @apply bg-canvas text-ink antialiased;
+    font-feature-settings: "cv11", "ss01";
+    scrollbar-gutter: stable;
+  }
+  body {
+    @apply min-h-screen font-sans text-[15px] leading-relaxed;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent;
+  }
+  button,
+  [role="button"],
+  summary {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+@layer components {
+  /* Texte long rendu depuis le Markdown de la spec. */
+  .spec-prose {
+    @apply prose max-w-none prose-slate dark:prose-invert;
+    --tw-prose-body: var(--ink);
+    --tw-prose-headings: var(--ink);
+    --tw-prose-links: var(--accent);
+    --tw-prose-bold: var(--ink);
+    --tw-prose-code: var(--ink);
+    --tw-prose-quotes: var(--muted);
+    --tw-prose-quote-borders: var(--line);
+    --tw-prose-hr: var(--line);
+    --tw-prose-th-borders: var(--line);
+    --tw-prose-td-borders: var(--line);
+    --tw-prose-bullets: var(--faint);
+    --tw-prose-counters: var(--faint);
+    font-size: 0.95rem;
+    line-height: 1.7;
+  }
+  .spec-prose :where(code):not(:where(pre code)) {
+    @apply rounded-md bg-raised px-1.5 py-0.5 text-[0.85em] font-medium;
+  }
+  .spec-prose :where(code)::before,
+  .spec-prose :where(code)::after {
+    content: none;
+  }
+  .spec-prose :where(pre) {
+    @apply rounded-xl border border-line bg-raised text-ink;
+  }
+  .spec-prose :where(table) {
+    @apply block overflow-x-auto text-sm;
+  }
+  .spec-prose :where(h3) {
+    @apply mt-8 text-[1.05rem];
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

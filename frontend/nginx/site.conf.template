@@ -1,0 +1,50 @@
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # DNS interne de Docker : l'adresse de l'API est résolue à chaque requête, nginx démarre et
+    # reste valide même si le conteneur de l'API est recréé.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $api_upstream http://${API_UPSTREAM};
+
+    client_max_body_size ${MAX_UPLOAD_MB}m;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # --- API -------------------------------------------------------------------------
+    location = /api/v1/auth/login {
+        limit_req zone=login burst=10 nodelay;
+        include /etc/nginx/snippets/security-headers.conf;
+        include /tmp/proxy.inc;
+    }
+
+    location /api/ {
+        include /etc/nginx/snippets/security-headers.conf;
+        include /tmp/proxy.inc;
+    }
+
+    # Les métriques de l'API ne sortent pas du réseau Docker.
+    location = /metrics {
+        return 404;
+    }
+
+    # --- application -----------------------------------------------------------------
+    # Fichiers au nom haché par le build : cache long et immuable.
+    location /assets/ {
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+
+    location / {
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+}
