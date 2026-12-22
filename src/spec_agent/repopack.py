@@ -17,6 +17,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .tracing import observe
+
 CONFIG_PATH = Path(os.environ.get("REPOMIX_CONFIG", "/app/repomix.config.json"))
 NON_CODE_PATTERNS = ",".join(
     f"**/*.{ext}"
@@ -42,6 +44,7 @@ def _run(root: Path, out: Path, extra: list[str]) -> int:
     return out.stat().st_size // 3  # estimation prudente si le résumé change de format
 
 
+@observe(name="pack Repomix", capture_input=False, capture_output=False)
 def build_context(root: Path, work: Path, max_tokens: int) -> dict:
     """Choisit le meilleur contexte qui tient dans `max_tokens`.
 

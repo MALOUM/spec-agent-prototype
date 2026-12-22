@@ -9,12 +9,17 @@ dependencies = [
     "boto3>=1.40",
     "pydantic>=2.9",
     "httpx>=0.27",
+    # Tracing : décorateur @observe et export OpenTelemetry vers Langfuse.
+    "langfuse>=5.3,<6",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+    # Fil d'activité en direct (flux Redis par run).
+    "redis>=5",
     # Versions 0.x : les grammaires sont dans le paquet, aucun téléchargement à l'exécution.
     "tree-sitter-language-pack>=0.13,<1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "fakeredis>=2.26"]
 
 [project.scripts]
 spec-agent = "spec_agent.cli:main"

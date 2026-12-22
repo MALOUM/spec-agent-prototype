@@ -1,12 +1,14 @@
 # Outils Node : Repomix (pack du dépôt donné en contexte aux agents) et l'analyseur Mermaid
 # (contrôle de syntaxe des diagrammes à la relecture).
-FROM node:22-slim AS node
+ARG NODE_IMAGE=node:22-slim
+ARG PYTHON_IMAGE=python:3.12-slim
+FROM ${NODE_IMAGE} AS node
 RUN npm install --global repomix@1.19.0
 WORKDIR /opt/mermaid-check
 COPY tools/mermaid-check/package.json ./
 RUN npm install --omit=dev
 
-FROM python:3.12-slim
+FROM ${PYTHON_IMAGE}
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app

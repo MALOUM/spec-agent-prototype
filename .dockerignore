@@ -3,3 +3,6 @@
 out
 .venv
 **/__pycache__
+backend
+frontend
+**/node_modules

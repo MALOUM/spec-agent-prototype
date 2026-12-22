@@ -8,10 +8,15 @@ valeur : seul le câblage (outils, citations, Mermaid, assemblage) est exercé.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Débit du texte simulé : quelques mots toutes les quelques dizaines de millisecondes.
+STREAM_WORDS = 3
+STREAM_DELAY = float(os.environ.get("MOCK_STREAM_DELAY_MS", "40")) / 1000
 
 
 def _text(content) -> str:
@@ -20,6 +25,36 @@ def _text(content) -> str:
     if isinstance(content, list):
         return "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
     return ""
+
+
+CHANGE_WORDS = re.compile(r"détaill|réécri|reecri|ajoute|modifi|corrige|restructur|complète|complete", re.IGNORECASE)
+
+
+def decide_chat(messages: list[dict], system_text: str, tool_results: list[str]) -> dict:
+    """Chat d'affinage : cherche, lit, puis répond ; fait réécrire une section si on le demande."""
+    question = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    # Seuls les outils appelés depuis la dernière question comptent (les tours passés sont rejoués en texte).
+    last_user = max(i for i, m in enumerate(messages) if m.get("role") == "user")
+    results = [_text(m.get("content")) for m in messages[last_user + 1 :] if m.get("role") == "tool"]
+    sections = re.findall(r"^- `([^`]+)` : (.+?) \(", system_text, re.MULTILINE)
+    wants_change = bool(CHANGE_WORDS.search(question)) and bool(sections)
+
+    if not results:
+        return {"tool": "search_code", "args": {"pattern": "^(class|def) ", "glob": "*.py"}}
+    if len(results) == 1:
+        hit = re.search(r"^([^\s:]+):(\d+):", results[0], re.MULTILINE)
+        path = hit.group(1) if hit else "pyproject.toml"
+        return {"tool": "read_file", "args": {"path": path, "start_line": 1, "end_line": 12}}
+    header = re.search(r"^# (\S+) — lignes (\d+)-(\d+)", results[1], re.MULTILINE)
+    cite = "`{0}` [{0}:L{1}-L{2}]".format(*header.groups()) if header else "le dépôt"
+    if wants_change and len(results) == 2:
+        target = next((sid for sid, title in sections if title.lower() in question.lower()), sections[0][0])
+        return {"tool": "rewrite_section", "args": {"section_id": target, "instructions": question}}
+    lines = [f"Réponse simulée, après lecture de {cite}."]
+    if wants_change:
+        lines += ["", f"J'ai fait réécrire la section concernée par l'agent rédacteur : {results[2]}"]
+    lines += ["", "> ⚠️ **Incertain** : réponse du faux modèle de test, sans analyse réelle."]
+    return {"text": "\n".join(lines)}
 
 
 def decide(messages: list[dict]) -> dict:
@@ -45,6 +80,10 @@ def decide(messages: list[dict]) -> dict:
         line = re.search(r"^Le fichier .* a été lu par le modèle simulé .*$", user_text, re.MULTILINE)
         edits = [{"old": line.group(0), "new": line.group(0) + " Passage relu par le correcteur simulé."}] if line else []
         return {"text": json.dumps({"edits": edits, "non_resolus": []})}
+
+    # Reconnu au début du prompt seulement : le dépôt analysé, cité plus loin, peut contenir ces mots.
+    if system_text.lstrip().startswith("Tu es l'agent orchestrateur"):
+        return decide_chat(messages, system_text, tool_results)
 
     if not tool_results:
         return {"tool": "list_dir", "args": {"path": ".", "depth": 1}}
@@ -126,18 +165,32 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         chunk = {**base, "object": "chat.completion.chunk"}
-        events = [
-            {**chunk, "choices": [{"index": 0, "delta": message, "finish_reason": None}]},
+        if "tool" in decision:
+            deltas = [message]
+        else:
+            # Le texte part par petits morceaux, comme un vrai modèle : c'est ce qui permet de
+            # vérifier l'affichage au fil de l'eau dans l'application.
+            words = re.findall(r"\S+\s*", decision["text"])
+            pieces = ["".join(words[i : i + STREAM_WORDS]) for i in range(0, len(words), STREAM_WORDS)]
+            deltas = [{"role": "assistant", "content": ""}] + [{"content": piece} for piece in pieces]
+        events = [{**chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]} for delta in deltas]
+        events += [
             {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
             {**chunk, "choices": [], "usage": usage},
         ]
-        payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
-        data = payload.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(data)
+        self.close_connection = True
+        for event in events:
+            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+            if len(deltas) > 1 and STREAM_DELAY:
+                time.sleep(STREAM_DELAY)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
     def _json(self, status: int, obj: dict) -> None:
         data = json.dumps(obj).encode()

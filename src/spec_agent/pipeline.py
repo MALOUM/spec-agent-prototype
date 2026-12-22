@@ -9,8 +9,10 @@ from pathlib import Path
 
 from . import agent as agent_mod
 from . import index as index_mod
+from . import prompts as prompts_mod
 from . import repopack
 from . import review as review_mod
+from . import live, runctx
 from .citations import check_section, repair_paths
 from .config import Settings
 from .repo import RepoExplorer, download_github_zip, extract_zip
@@ -32,6 +34,8 @@ def ingest(settings: Settings, storage: Storage, run_id: str, repo: str, ref: st
         storage.upload_file(zip_key, local)
         meta = {**info, "zip_key": zip_key}
     storage.put_json(f"{prefix}/source.json", meta)
+    commit = f" (commit {meta['commit_sha'][:8]})" if meta.get("commit_sha") else ""
+    live.emit("status", run_id=run_id, scope=live.PREP, message=f"Dépôt {meta['repo']} archivé{commit}", state="done")
     return meta
 
 
@@ -71,8 +75,26 @@ def plan(settings: Settings, storage: Storage, run_id: str, template_key: str, l
         "sections": [s.to_dict() for s in parsed.sections],
         "overview": explorer.overview(),
         "source": source,
+        # Prompts figés pour tout le run : même préfixe pour toutes les sections, run reproductible.
+        "prompts": prompts_mod.store(settings).resolve_all(),
     }
     storage.put_json(f"{prefix}/plan.json", data)
+    modes = {
+        "full": "le dépôt entier tient dans le contexte",
+        "index": "dépôt volumineux, une carte va être dressée",
+        "map": "carte compressée du dépôt",
+        "tools": "lecture du code à la demande",
+    }
+    live.emit(
+        "status",
+        run_id=run_id,
+        scope=live.PREP,
+        state="done",
+        message=(
+            f"Plan : {len(data['sections'])} sections, {data['overview']['file_count']} fichiers lus, "
+            f"{modes.get(context['mode'], context['mode'])}"
+        ),
+    )
     return data
 
 
@@ -123,16 +145,21 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     previous_meta = storage.get_json(meta_key) if storage.exists(meta_key) else {}
     previous_md = storage.get_text(md_key) if feedback and storage.exists(md_key) else ""
 
-    draft = agent_mod.write_section(
-        settings,
-        explorer,
-        outline=[s["title"] for s in plan_data["sections"]],
-        title=section["title"],
-        instructions=section["instructions"],
-        feedback=feedback,
-        previous_markdown=previous_md,
-        **common,
-    )
+    # Un run fige ses prompts à l'étape plan. Une régénération demandée par un relecteur prend
+    # les prompts courants : c'est le moyen d'essayer une consigne modifiée sur une section.
+    pinned = prompts_mod.store(settings).resolve_all() if feedback else plan_data.get("prompts") or {}
+    step = "régénération" if feedback else "rédaction"
+    with runctx.bind(run_id, step, section_id, common["repo"], pinned):
+        draft = agent_mod.write_section(
+            settings,
+            explorer,
+            outline=[s["title"] for s in plan_data["sections"]],
+            title=section["title"],
+            instructions=section["instructions"],
+            feedback=feedback,
+            previous_markdown=previous_md,
+            **common,
+        )
     if not draft.markdown:
         raise RuntimeError(f"Le modèle a renvoyé une section vide pour « {section['title']} »")
 
@@ -146,7 +173,8 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
         "title": section["title"],
         "version": version,
         "feedback": feedback,
-        "model": settings.llm_model,
+        "model": settings.llm_model_label,
+        "prompt_versions": {name: item.get("version") for name, item in pinned.items()},
         "usage": draft.usage,
         "tool_calls": draft.tool_calls,
         "continuations": draft.continuations,
@@ -159,13 +187,61 @@ def write_section(settings: Settings, storage: Storage, run_id: str, section_id:
     return meta
 
 
+def patch_section(
+    settings: Settings, storage: Storage, run_id: str, section_id: str, old_text: str, new_text: str, note: str = ""
+) -> dict:
+    """Remplace un passage précis d'une section (correction ponctuelle demandée dans le chat).
+
+    Le passage doit apparaître une seule fois. La version précédente rejoint l'historique.
+    """
+    prefix = run_prefix(run_id)
+    plan_data = storage.get_json(f"{prefix}/plan.json")
+    if not any(s["id"] == section_id for s in plan_data["sections"]):
+        known = ", ".join(s["id"] for s in plan_data["sections"])
+        raise KeyError(f"Section inconnue : {section_id}. Sections disponibles : {known}")
+    md_key = f"{prefix}/sections/{section_id}.md"
+    meta_key = f"{prefix}/sections/{section_id}.json"
+    markdown = storage.get_text(md_key)
+    count = markdown.count(old_text) if old_text else 0
+    if count == 0:
+        raise ValueError("Passage introuvable dans la section : recopie-le à l'identique après l'avoir relu.")
+    if count > 1:
+        raise ValueError(f"Passage présent {count} fois dans la section : élargis-le pour qu'il soit unique.")
+    updated = markdown.replace(old_text, new_text, 1).strip()
+    if not updated:
+        raise ValueError("La section ne peut pas être vidée.")
+    explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
+    updated, repaired = repair_paths(updated, explorer)
+
+    meta = storage.get_json(meta_key)
+    version = int(meta.get("version", 1)) + 1
+    storage.put_text(f"{prefix}/sections/history/{section_id}.v{version - 1}.md", markdown)
+    meta.update(
+        {
+            "version": version,
+            "feedback": note,
+            "repaired_citations": repaired,
+            "checks": check_section(updated, explorer),
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    )
+    storage.put_text(md_key, updated)
+    storage.put_json(meta_key, meta)
+    return meta
+
+
 def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
     """Relit toutes les sections d'un run et corrige les défauts trouvés.
 
     Une section déjà relue (reprise après un échec) n'est pas refaite.
     """
+    plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
+    with runctx.bind(run_id, "relecture", repo=plan_data["source"]["repo"], prompts=plan_data.get("prompts")):
+        return _review_run(settings, storage, run_id, plan_data)
+
+
+def _review_run(settings: Settings, storage: Storage, run_id: str, plan_data: dict) -> dict:
     prefix = run_prefix(run_id)
-    plan_data = storage.get_json(f"{prefix}/plan.json")
     explorer, common = agent_context(settings, storage, run_id, plan_data)
     sections = []
     for section in plan_data["sections"]:
@@ -185,9 +261,23 @@ def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
 
     # 1. Contrôles : citations de chaque section, cohérence de l'ensemble, diagrammes.
     with ThreadPoolExecutor(max_workers=4) as pool:
-        coherence = pool.submit(review_mod.find_contradictions, settings, sections)
-        verified = list(pool.map(lambda s: review_mod.verify_citations(settings, explorer, s["markdown"]), todo))
+        coherence = pool.submit(runctx.carry(lambda items: review_mod.find_contradictions(settings, items)), sections)
+
+        def verify(section: dict) -> tuple[list[dict], dict]:
+            with runctx.sub_step("relecture", section["id"]):
+                live.status(f"Contrôle des citations de « {section['title']} »", state="running", key=f"verify-{section['id']}")
+                verdicts, usage = review_mod.verify_citations(settings, explorer, section["markdown"])
+                wrong = sum(1 for item in verdicts if item["verdict"] in ("non", "partiel"))
+                live.status(
+                    f"Citations de « {section['title']} » : {len(verdicts)} contrôlées, {wrong} à reprendre",
+                    state="done",
+                    key=f"verify-{section['id']}",
+                )
+                return verdicts, usage
+
+        verified = list(pool.map(runctx.carry(verify), todo))
         contradictions, coherence_usage = coherence.result()
+        live.status(f"Cohérence entre sections : {len(contradictions)} contradiction(s) relevée(s)", state="done")
     storage.put_json(f"{prefix}/review.json", {"contradictions": contradictions, "usage": coherence_usage})
 
     # 2. Correction ciblée, section par section.
@@ -218,13 +308,23 @@ def review_run(settings: Settings, storage: Storage, run_id: str) -> dict:
             "mermaid_checked": diagrams is not None,
         }
         if issues:
-            result = review_mod.correct_section(settings, explorer, common, section["title"], markdown, issues)
+            with runctx.sub_step("correction", section["id"]):
+                key = f"correct-{section['id']}"
+                live.status(f"Correction de « {section['title']} » : {len(issues)} point(s)", state="running", key=key)
+                result = review_mod.correct_section(
+                    settings, explorer, common, section["title"], markdown, issues
+                )
+                live.status(
+                    f"« {section['title']} » corrigée : {result['edits_applied']} modification(s) appliquée(s)",
+                    state="done",
+                    key=key,
+                )
             markdown, _ = repair_paths(review_mod.strip_uncertain_duplicates(result.pop("markdown")), explorer)
             review.update(result)
         return {"section": section, "markdown": markdown, "review": review}
 
     with ThreadPoolExecutor(max_workers=max(1, settings.worker_slots)) as pool:
-        results = list(pool.map(correct, zip(todo, verified)))
+        results = list(pool.map(runctx.carry(correct), zip(todo, verified)))
 
     for result in results:
         section, markdown, meta = result["section"], result["markdown"], result["section"]["meta"]
@@ -260,7 +360,7 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
     origin = f"`{repo_label}`" + (f" au commit `{sha[:12]}`" if sha else "")
     parts.append(
         f"> Générée automatiquement à partir de {origin} le "
-        f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC, modèle `{settings.llm_model}`. "
+        f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC, modèle `{settings.llm_model_label}`. "
         "Les références entre crochets renvoient aux fichiers et lignes du dépôt. "
         "Les passages marqués ⚠️ sont à vérifier par un humain."
     )
@@ -361,6 +461,7 @@ def assemble(settings: Settings, storage: Storage, run_id: str) -> dict:
         report["index"] = storage.get_json(f"{context['index_prefix']}/manifest.json")
         report["index"]["reused"] = report["index"].get("built_by_run") != run_id
     storage.put_json(f"{prefix}/report.json", report)
+    live.emit("status", run_id=run_id, scope="end", message="Spécification assemblée", state="done")
     return report
 
 
@@ -383,14 +484,29 @@ def build_index(settings: Settings, storage: Storage, run_id: str) -> dict:
     if storage.exists(f"{ipfx}/manifest.json"):
         return {"indexed": False, "reused": True}
     repo = plan_data["source"]["repo"]
+    with runctx.bind(run_id, "index", repo=repo, prompts=plan_data.get("prompts")):
+        return _build_index(settings, storage, run_id, plan_data, ipfx)
+
+
+def _build_index(settings: Settings, storage: Storage, run_id: str, plan_data: dict, ipfx: str) -> dict:
+    repo = plan_data["source"]["repo"]
     explorer = local_repo(settings, storage, run_id, plan_data["source"]["zip_key"])
     entries = index_mod.scan_repo(explorer)
+    live.status(
+        f"Carte du dépôt : {len(entries)} fichiers, {sum(len(e['symbols']) for e in entries)} symboles", state="done"
+    )
+    live.status("Description du rôle de chaque fichier", state="running", key="roles")
 
     # Rôles déjà écrits pour d'autres versions du dépôt : un fichier inchangé n'est pas redécrit.
     roles_key = index_mod.roles_key(repo)
     known_roles = storage.get_json(roles_key) if storage.exists(roles_key) else {}
     described = index_mod.describe_files(settings, entries, known_roles)
     storage.put_json(roles_key, known_roles)
+    live.status(
+        f"Rôles : {described['described']} fichiers décrits, {described['reused']} repris d'une version précédente",
+        state="done",
+        key="roles",
+    )
 
     for entry in entries:
         entry.pop("head", None)

@@ -24,10 +24,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import agent as agent_mod
+from . import prompts, runctx, tracing
 from .citations import CITATION_RE, MERMAID_RE, find_citations
 from .config import Settings
 from .index import _complete, add_usage, parse_json
 from .repo import RepoExplorer
+from .tracing import observe
 
 VERIFY_BATCH = 8
 VERIFY_WORKERS = 6
@@ -37,52 +39,6 @@ EXCERPT_MARGIN = 12
 MAX_IMPRECISE_ISSUES = 10
 MAX_FIXED_SPAN = 80
 MAX_ISSUES = 24
-
-VERIFY_SYSTEM = """Tu vérifies les citations d'une spécification technique. Pour chaque item, on te \
-donne une phrase de la spec, la citation visée et l'extrait de code cité (lignes numérotées). \
-Dis si l'extrait étaye ce que la phrase affirme à propos de cette citation.
-
-- "oui" : l'extrait montre bien ce qui est affirmé ;
-- "partiel" : bon endroit, mais les lignes sont décalées ou l'affirmation dépasse ce que montre l'extrait ;
-- "non" : l'extrait ne montre pas cela, ou il contredit la phrase.
-
-L'extrait montre aussi quelques lignes avant et après la plage citée. Si le verdict n'est pas "oui" \
-et que la plage qui étaye exactement la phrase est visible dans l'extrait, donne-la dans "lignes" \
-(par exemple "L12-L20") ; sinon laisse "lignes" vide.
-
-Réponds uniquement avec un objet JSON : {"items": [{"id": 0, "verdict": "oui|partiel|non", \
-"raison": "15 mots au plus, vide si oui", "lignes": ""}]}. Un objet par item, dans l'ordre."""
-
-COHERENCE_SYSTEM = """Tu relis une spécification technique découpée en sections, écrites séparément. \
-Relève ce qui se contredit, entre deux sections ou à l'intérieur d'une seule : un décompte qui ne \
-correspond pas à la liste qui le suit, un même élément nommé ou chiffré différemment, deux \
-affirmations incompatibles, un renvoi vers un passage qui n'existe pas. Ne relève ni le style, ni \
-les redites, ni ce qui manque.
-
-Réponds uniquement avec un objet JSON : {"problemes": [{"sections": ["identifiant"], \
-"probleme": "ce qui se contredit, 30 mots au plus", "extraits": ["un passage exact de la spec, 15 mots au plus"]}]}. \
-10 problèmes au plus, les plus nets d'abord. Liste vide s'il n'y en a pas."""
-
-CORRECT_PROMPT = """Tu as rédigé la section « {title} » ci-dessous. Une relecture a relevé les défauts \
-numérotés qui suivent. Pour chacun, relis le code concerné avec read_files (regroupe tes lectures), \
-puis corrige le passage : rectifie l'affirmation, ajuste la plage de lignes citée, ou, si le code ne \
-permet pas de trancher, remplace l'affirmation par une ligne `> ⚠️ **Incertain** : …`. Ne touche à \
-rien d'autre.
-
-<section>
-{markdown}
-</section>
-
-<defauts>
-{issues}
-</defauts>
-
-Réponds uniquement avec un objet JSON :
-{{"edits": [{{"old": "passage copié à l'identique depuis la section (une ligne ou une phrase)", \
-"new": "son remplacement"}}], "non_resolus": ["numéro et raison, pour les défauts laissés tels quels"]}}
-`old` doit apparaître une seule fois dans la section. Si un défaut n'en est pas un après \
-vérification, ne produis pas d'edit pour lui."""
-
 
 # -- citations ----------------------------------------------------------------
 
@@ -149,7 +105,10 @@ def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], di
         f"### Item {i}\nPhrase : {c['line']}\nCitation : [{c['label']}]\nExtrait :\n```\n{c['excerpt']}\n```"
         for i, c in enumerate(batch)
     ]
-    text, usage = _complete(settings, settings.llm_model_review, VERIFY_SYSTEM, "\n\n".join(parts), 4000)
+    system = prompts.render(prompts.REVIEW_VERIFY)
+    text, usage = _complete(
+        settings, settings.llm_model_review, system, "\n\n".join(parts), 4000, "contrôle des citations"
+    )
     verdicts: dict[int, dict] = {}
     try:
         for item in parse_json(text).get("items") or []:
@@ -179,6 +138,7 @@ def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], di
     return results, usage
 
 
+@observe(name="contrôle des citations", as_type="evaluator", capture_input=False, capture_output=False)
 def verify_citations(settings: Settings, explorer: RepoExplorer, markdown: str) -> tuple[list[dict], dict]:
     """Confronte chaque citation valide aux lignes citées. Renvoie un verdict par citation."""
     claims = []
@@ -191,9 +151,13 @@ def verify_citations(settings: Settings, explorer: RepoExplorer, markdown: str) 
     results: list[dict] = []
     if batches:
         with ThreadPoolExecutor(max_workers=VERIFY_WORKERS) as pool:
-            for batch_results, counts in pool.map(lambda b: _verify_batch(settings, b), batches):
+            for batch_results, counts in pool.map(runctx.carry(lambda b: _verify_batch(settings, b)), batches):
                 results += batch_results
                 add_usage(usage, counts)
+    verdicts: dict[str, int] = {}
+    for item in results:
+        verdicts[str(item.get("verdict", ""))] = verdicts.get(str(item.get("verdict", "")), 0) + 1
+    tracing.annotate(input={"citations": len(claims)}, output=verdicts)
     return results, usage
 
 
@@ -222,12 +186,14 @@ def fix_line_ranges(markdown: str, verdicts: list[dict]) -> tuple[str, int]:
 # -- cohérence ------------------------------------------------------------------
 
 
+@observe(name="cohérence entre sections", as_type="evaluator", capture_input=False, capture_output=False)
 def find_contradictions(settings: Settings, sections: list[dict]) -> tuple[list[dict], dict]:
     """`sections` : liste de {"id", "title", "markdown"}. Renvoie les contradictions relevées."""
     body = "\n\n".join(
         f'<section id="{s["id"]}" titre="{s["title"]}">\n{s["markdown"]}\n</section>' for s in sections
     )
-    text, usage = _complete(settings, settings.llm_model, COHERENCE_SYSTEM, body, 8000)
+    system = prompts.render(prompts.REVIEW_COHERENCE)
+    text, usage = _complete(settings, settings.llm_model, system, body, 8000, "cohérence entre sections")
     known = {s["id"] for s in sections}
     problems = []
     try:
@@ -257,6 +223,7 @@ def mermaid_script() -> Path | None:
     return script if script.is_file() and shutil.which("node") else None
 
 
+@observe(name="analyse Mermaid", as_type="guardrail", capture_input=False, capture_output=False)
 def mermaid_errors(markdown: str) -> list[str] | None:
     """Erreurs de syntaxe des diagrammes, par le vrai analyseur Mermaid. None s'il est absent."""
     blocks = MERMAID_RE.findall(markdown)
@@ -335,13 +302,17 @@ def apply_edits(markdown: str, edits: list) -> tuple[str, int, int]:
     return markdown, applied, rejected
 
 
+@observe(name="agent de correction", as_type="agent", capture_input=False, capture_output=False)
 def correct_section(
     settings: Settings, explorer: RepoExplorer, common: dict, title: str, markdown: str, issues: list[str]
 ) -> dict:
     """Fait corriger une section par l'agent. Renvoie le texte corrigé et le détail de l'opération."""
-    agent = agent_mod.make_agent(settings, explorer, **common)
-    prompt = CORRECT_PROMPT.format(
-        title=title, markdown=markdown, issues="\n".join(f"{n}. {issue}" for n, issue in enumerate(issues, 1))
+    agent = agent_mod.make_agent(settings, explorer, **common, generation="correction")
+    prompt = prompts.render(
+        prompts.REVIEW_CORRECT,
+        title=title,
+        markdown=markdown,
+        issues="\n".join(f"{n}. {issue}" for n, issue in enumerate(issues, 1)),
     )
     text, _ = agent_mod.run_with_continuation(agent, prompt)
     usage, tool_calls = agent_mod.agent_usage(agent)

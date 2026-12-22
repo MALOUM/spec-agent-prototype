@@ -13,7 +13,7 @@ from datetime import timedelta
 from hatchet_sdk import Context, Hatchet, NonRetryableError
 from pydantic import BaseModel
 
-from . import pipeline
+from . import chat, pipeline, tracing
 from .config import load_settings
 from .repo import RepoError
 from .storage import Storage
@@ -40,6 +40,15 @@ class SectionInput(BaseModel):
     feedback: str = ""
 
 
+def _section_summary(meta: dict) -> dict:
+    return {
+        "version": meta["version"],
+        "citations": meta["checks"]["citations"],
+        "tool_calls": meta["tool_calls"],
+        "prompt_versions": meta.get("prompt_versions", {}),
+    }
+
+
 def _deps():
     settings = load_settings()
     return settings, Storage(settings)
@@ -56,7 +65,9 @@ def _deps():
 def write_section(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
     ctx.log(f"Rédaction de la section {input.section_id} (tentative {ctx.attempt_number})")
-    meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
+    with tracing.task(input.run_id, "rédaction", section_id=input.section_id):
+        meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
+        tracing.annotate(output=_section_summary(meta))
     ctx.log(f"Section {input.section_id} : {meta['checks']['citations']} citations, {meta['tool_calls']} appels d'outils")
     return meta
 
@@ -68,8 +79,11 @@ generate_spec = hatchet.workflow(name="generate-spec", input_validator=GenerateS
 def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
     storage.ensure_bucket()
+    source = {"repo": input.repo, "ref": input.ref, "zip": bool(input.source_zip_key)}
     try:
-        meta = pipeline.ingest(settings, storage, input.run_id, input.repo, input.ref, input.source_zip_key)
+        with tracing.task(input.run_id, "ingest", input=source, metadata={"repo": input.repo}):
+            meta = pipeline.ingest(settings, storage, input.run_id, input.repo, input.ref, input.source_zip_key)
+            tracing.annotate(output={"zip_key": meta["zip_key"], "commit_sha": meta.get("commit_sha", "")})
     except (RepoError, FileNotFoundError) as exc:
         # Repo introuvable ou inaccessible : rejouer ne changera rien.
         raise NonRetryableError(str(exc)) from exc
@@ -80,22 +94,27 @@ def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
 @generate_spec.task(parents=[ingest], execution_timeout=timedelta(minutes=10), retries=1)
 def plan(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    data = pipeline.plan(settings, storage, input.run_id, input.template_key, input.language)
-    return {
-        "section_ids": [s["id"] for s in data["sections"]],
-        "file_count": data["overview"]["file_count"],
-        "context_mode": data["context"]["mode"],
-        "context_tokens": data["context"]["tokens"],
-        "shared_context": bool(data["context"]["key"] or data["context"]["mode"] == "index")
-        and settings.prompt_cache,
-    }
+    with tracing.task(input.run_id, "plan", input={"template": input.template_key, "language": input.language}):
+        data = pipeline.plan(settings, storage, input.run_id, input.template_key, input.language)
+        result = {
+            "section_ids": [s["id"] for s in data["sections"]],
+            "file_count": data["overview"]["file_count"],
+            "context_mode": data["context"]["mode"],
+            "context_tokens": data["context"]["tokens"],
+            "shared_context": bool(data["context"]["key"] or data["context"]["mode"] == "index")
+            and settings.prompt_cache,
+        }
+        tracing.annotate(output=result)
+    return result
 
 
 @generate_spec.task(parents=[plan], execution_timeout=timedelta(minutes=30), retries=1)
 def index(input: GenerateSpecInput, ctx: Context) -> dict:
     """Construit la carte du dépôt (tree-sitter, puis un rôle par fichier) si elle n'existe pas déjà."""
     settings, storage = _deps()
-    result = pipeline.build_index(settings, storage, input.run_id)
+    with tracing.task(input.run_id, "index"):
+        result = pipeline.build_index(settings, storage, input.run_id)
+        tracing.annotate(output={k: v for k, v in result.items() if isinstance(v, (bool, int, str))})
     if result["indexed"]:
         ctx.log(
             f"Index : {result['files']} fichiers, {result['symbols']} symboles, "
@@ -132,7 +151,9 @@ def review(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
     if not settings.review_enabled:
         return {"reviewed": 0}
-    result = pipeline.review_run(settings, storage, input.run_id)
+    with tracing.task(input.run_id, "relecture"):
+        result = pipeline.review_run(settings, storage, input.run_id)
+        tracing.annotate(output=result)
     ctx.log(f"Relecture : {result}")
     return result
 
@@ -140,22 +161,62 @@ def review(input: GenerateSpecInput, ctx: Context) -> dict:
 @generate_spec.task(parents=[review], execution_timeout=timedelta(minutes=5), retries=1)
 def assemble(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    return pipeline.assemble(settings, storage, input.run_id)
+    with tracing.task(input.run_id, "assemblage"):
+        result = pipeline.assemble(settings, storage, input.run_id)
+        tracing.annotate(output=result.get("totals", {}))
+    return result
 
 
 regenerate_section = hatchet.workflow(name="regenerate-section", input_validator=SectionInput)
 
 
+def _regeneration(input: SectionInput, ctx: Context) -> dict:
+    """Une régénération a sa propre trace, rangée dans la session du run."""
+    return {
+        "trace_key": f"{input.run_id}:regeneration:{ctx.workflow_run_id}",
+        "trace_name": f"régénération {input.run_id} · {input.section_id}",
+        "section_id": input.section_id,
+    }
+
+
 @regenerate_section.task(execution_timeout=timedelta(minutes=30), retries=1)
 def rewrite(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    return pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
+    with tracing.task(input.run_id, "régénération", input={"feedback": input.feedback}, **_regeneration(input, ctx)):
+        meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
+        tracing.annotate(output=_section_summary(meta))
+        return meta
 
 
 @regenerate_section.task(parents=[rewrite], execution_timeout=timedelta(minutes=5), retries=1)
 def reassemble(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    return pipeline.assemble(settings, storage, input.run_id)
+    with tracing.task(input.run_id, "assemblage", **_regeneration(input, ctx)):
+        return pipeline.assemble(settings, storage, input.run_id)
 
 
-WORKFLOWS = [generate_spec, write_section, regenerate_section]
+class ChatInput(BaseModel):
+    run_id: str
+    turn_id: str
+    message: str
+    author: str = ""
+
+
+@hatchet.task(name="chat-turn", input_validator=ChatInput, execution_timeout=timedelta(minutes=45))
+def chat_turn(input: ChatInput, ctx: Context) -> dict:
+    """Un tour du chat d'affinage : l'agent orchestrateur répond et modifie la spec au besoin."""
+    settings, storage = _deps()
+    with tracing.task(
+        input.run_id,
+        "chat",
+        trace_key=f"{input.run_id}:chat:{input.turn_id}",
+        trace_name=f"chat {input.run_id}",
+        input={"message": input.message},
+    ):
+        reply = chat.run_turn(settings, storage, input.run_id, input.turn_id, input.message, input.author)
+        tracing.annotate(output={"status": reply["status"], "sections": [c["id"] for c in reply["changed_sections"]]})
+    ctx.log(f"Chat {input.turn_id} : {reply['status']}, {len(reply['changed_sections'])} section(s) modifiée(s)")
+    return {"status": reply["status"], "changed_sections": reply["changed_sections"]}
+
+
+WORKFLOWS = [generate_spec, write_section, regenerate_section, chat_turn]

@@ -1,0 +1,355 @@
+"""Adaptateurs Postgres des dépôts du domaine."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from spec_api.domain.runs import Regeneration, Run, RunStatus, SourceKind, Step
+from spec_api.domain.templates import Template
+from spec_api.domain.users import Role, Session, User
+
+from .models import RegenerationRow, RunRow, SessionRow, TemplateRow, UserRow
+
+
+class SqlUnitOfWork:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def commit(self) -> None:
+        await self._session.commit()
+
+
+# -- comptes --------------------------------------------------------------------
+
+
+def _user(row: UserRow) -> User:
+    return User(
+        id=row.id,
+        email=row.email,
+        display_name=row.display_name,
+        role=Role(row.role),
+        password_hash=row.password_hash,
+        is_active=row.is_active,
+        created_at=row.created_at,
+    )
+
+
+class SqlUserRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, user_id: str) -> User | None:
+        row = await self._session.get(UserRow, user_id)
+        return _user(row) if row else None
+
+    async def get_by_email(self, email: str) -> User | None:
+        row = await self._session.scalar(select(UserRow).where(UserRow.email == email))
+        return _user(row) if row else None
+
+    async def all(self) -> list[User]:
+        rows = await self._session.scalars(select(UserRow).order_by(UserRow.created_at))
+        return [_user(row) for row in rows]
+
+    async def count(self) -> int:
+        return int(await self._session.scalar(select(func.count()).select_from(UserRow)) or 0)
+
+    async def count_active_admins(self) -> int:
+        query = (
+            select(func.count())
+            .select_from(UserRow)
+            .where(UserRow.role == Role.ADMIN.value, UserRow.is_active.is_(True))
+        )
+        return int(await self._session.scalar(query) or 0)
+
+    async def add(self, user: User) -> None:
+        self._session.add(
+            UserRow(
+                id=user.id,
+                email=user.email,
+                display_name=user.display_name,
+                role=user.role.value,
+                password_hash=user.password_hash,
+                is_active=user.is_active,
+                created_at=user.created_at,
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, user: User) -> None:
+        await self._session.execute(
+            update(UserRow)
+            .where(UserRow.id == user.id)
+            .values(
+                display_name=user.display_name,
+                role=user.role.value,
+                password_hash=user.password_hash,
+                is_active=user.is_active,
+            )
+        )
+
+
+def _session(row: SessionRow) -> Session:
+    return Session(
+        id=row.id,
+        user_id=row.user_id,
+        token_hash=row.token_hash,
+        csrf_token=row.csrf_token,
+        created_at=row.created_at,
+        expires_at=row.expires_at,
+        last_seen_at=row.last_seen_at,
+        ip=row.ip,
+        user_agent=row.user_agent,
+    )
+
+
+class SqlSessionRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_by_token_hash(self, token_hash: str) -> Session | None:
+        row = await self._session.scalar(select(SessionRow).where(SessionRow.token_hash == token_hash))
+        return _session(row) if row else None
+
+    async def add(self, session: Session) -> None:
+        self._session.add(
+            SessionRow(
+                id=session.id,
+                user_id=session.user_id,
+                token_hash=session.token_hash,
+                csrf_token=session.csrf_token,
+                created_at=session.created_at,
+                expires_at=session.expires_at,
+                last_seen_at=session.last_seen_at,
+                ip=session.ip,
+                user_agent=session.user_agent,
+            )
+        )
+        await self._session.flush()
+
+    async def touch(self, session_id: str, now: datetime) -> None:
+        await self._session.execute(
+            update(SessionRow).where(SessionRow.id == session_id).values(last_seen_at=now)
+        )
+
+    async def delete(self, session_id: str) -> None:
+        await self._session.execute(delete(SessionRow).where(SessionRow.id == session_id))
+
+    async def delete_for_user(self, user_id: str, except_session_id: str | None = None) -> None:
+        query = delete(SessionRow).where(SessionRow.user_id == user_id)
+        if except_session_id:
+            query = query.where(SessionRow.id != except_session_id)
+        await self._session.execute(query)
+
+    async def delete_expired(self, now: datetime) -> None:
+        await self._session.execute(delete(SessionRow).where(SessionRow.expires_at < now))
+
+
+# -- templates --------------------------------------------------------------------
+
+
+def _template(row: TemplateRow) -> Template:
+    return Template(
+        id=row.id,
+        name=row.name,
+        description=row.description,
+        content=row.content,
+        is_default=row.is_default,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+class SqlTemplateRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, template_id: str) -> Template | None:
+        row = await self._session.get(TemplateRow, template_id)
+        return _template(row) if row else None
+
+    async def get_by_name(self, name: str) -> Template | None:
+        row = await self._session.scalar(select(TemplateRow).where(TemplateRow.name == name))
+        return _template(row) if row else None
+
+    async def all(self) -> list[Template]:
+        rows = await self._session.scalars(
+            select(TemplateRow).order_by(TemplateRow.is_default.desc(), TemplateRow.name)
+        )
+        return [_template(row) for row in rows]
+
+    async def add(self, template: Template) -> None:
+        self._session.add(
+            TemplateRow(
+                id=template.id,
+                name=template.name,
+                description=template.description,
+                content=template.content,
+                is_default=template.is_default,
+                created_by=template.created_by,
+                created_at=template.created_at,
+                updated_at=template.updated_at,
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, template: Template) -> None:
+        await self._session.execute(
+            update(TemplateRow)
+            .where(TemplateRow.id == template.id)
+            .values(
+                name=template.name,
+                description=template.description,
+                content=template.content,
+                updated_at=template.updated_at,
+            )
+        )
+
+    async def delete(self, template_id: str) -> None:
+        await self._session.execute(delete(TemplateRow).where(TemplateRow.id == template_id))
+
+
+# -- runs -------------------------------------------------------------------------
+
+
+def _run(row: RunRow) -> Run:
+    return Run(
+        id=row.id,
+        repo=row.repo,
+        ref=row.ref,
+        source_kind=SourceKind(row.source_kind),
+        source_zip_key=row.source_zip_key,
+        template_id=row.template_id,
+        template_name=row.template_name,
+        language=row.language,
+        status=RunStatus(row.status),
+        workflow_run_id=row.workflow_run_id,
+        error=row.error,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+        commit_sha=row.commit_sha,
+        summary=row.summary,
+        steps=[Step.from_dict(item) for item in row.steps or []],
+    )
+
+
+def _run_values(run: Run) -> dict[str, object]:
+    return {
+        "status": run.status.value,
+        "workflow_run_id": run.workflow_run_id,
+        "error": run.error,
+        "finished_at": run.finished_at,
+        "commit_sha": run.commit_sha,
+        "summary": run.summary,
+        "steps": [step.to_dict() for step in run.steps],
+    }
+
+
+class SqlRunRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, run_id: str) -> Run | None:
+        row = await self._session.get(RunRow, run_id)
+        return _run(row) if row else None
+
+    async def page(self, *, limit: int, offset: int) -> list[Run]:
+        rows = await self._session.scalars(
+            select(RunRow).order_by(RunRow.created_at.desc(), RunRow.id.desc()).limit(limit).offset(offset)
+        )
+        return [_run(row) for row in rows]
+
+    async def count(self) -> int:
+        return int(await self._session.scalar(select(func.count()).select_from(RunRow)) or 0)
+
+    async def list_active(self, limit: int) -> list[Run]:
+        active = [RunStatus.QUEUED.value, RunStatus.RUNNING.value]
+        rows = await self._session.scalars(
+            select(RunRow).where(RunRow.status.in_(active)).order_by(RunRow.created_at.desc()).limit(limit)
+        )
+        return [_run(row) for row in rows]
+
+    async def add(self, run: Run) -> None:
+        self._session.add(
+            RunRow(
+                id=run.id,
+                repo=run.repo,
+                ref=run.ref,
+                source_kind=run.source_kind.value,
+                source_zip_key=run.source_zip_key,
+                template_id=run.template_id,
+                template_name=run.template_name,
+                language=run.language,
+                created_by=run.created_by,
+                created_at=run.created_at,
+                **_run_values(run),
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, run: Run) -> None:
+        await self._session.execute(update(RunRow).where(RunRow.id == run.id).values(**_run_values(run)))
+
+    async def delete(self, run_id: str) -> None:
+        await self._session.execute(delete(RegenerationRow).where(RegenerationRow.run_id == run_id))
+        await self._session.execute(delete(RunRow).where(RunRow.id == run_id))
+
+
+def _regeneration(row: RegenerationRow) -> Regeneration:
+    return Regeneration(
+        id=row.id,
+        run_id=row.run_id,
+        section_id=row.section_id,
+        feedback=row.feedback,
+        status=RunStatus(row.status),
+        workflow_run_id=row.workflow_run_id,
+        error=row.error,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+    )
+
+
+class SqlRegenerationRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def list_for_run(self, run_id: str) -> list[Regeneration]:
+        rows = await self._session.scalars(
+            select(RegenerationRow)
+            .where(RegenerationRow.run_id == run_id)
+            .order_by(RegenerationRow.created_at.desc())
+        )
+        return [_regeneration(row) for row in rows]
+
+    async def add(self, regeneration: Regeneration) -> None:
+        self._session.add(
+            RegenerationRow(
+                id=regeneration.id,
+                run_id=regeneration.run_id,
+                section_id=regeneration.section_id,
+                feedback=regeneration.feedback,
+                status=regeneration.status.value,
+                workflow_run_id=regeneration.workflow_run_id,
+                error=regeneration.error,
+                created_by=regeneration.created_by,
+                created_at=regeneration.created_at,
+                finished_at=regeneration.finished_at,
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, regeneration: Regeneration) -> None:
+        await self._session.execute(
+            update(RegenerationRow)
+            .where(RegenerationRow.id == regeneration.id)
+            .values(
+                status=regeneration.status.value,
+                error=regeneration.error,
+                finished_at=regeneration.finished_at,
+            )
+        )

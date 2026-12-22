@@ -4,44 +4,19 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from strands import Agent, tool
 from strands.models.litellm import LiteLLMModel
-from strands.models.model import CacheConfig
+from strands.models.model import CacheConfig, ModelCapabilities, ModelInfo
 from strands.types.exceptions import MaxTokensReachedException
 
+from . import live, prompts, runctx, tracing
+from .tracing import observe
 from .config import Settings
 from .index import render_symbols
 from .repo import RepoExplorer
-
-SYSTEM_PROMPT = """Tu es un architecte logiciel senior. Tu rédiges UNE section d'une \
-spécification technique détaillée à partir du code source d'un dépôt, que tu explores \
-avec tes outils (lecture seule).
-
-Méthode
-- Explore avant d'écrire : repère les fichiers utiles (list_dir, find_files, search_code) \
-puis lis-les (read_file). Ne te fie jamais au seul nom d'un fichier.
-- N'affirme que ce que tu as lu dans le dépôt. N'invente ni fichier, ni fonction, ni comportement.
-
-Règles de rédaction
-- Langue de rédaction : {language}.
-- Réponds uniquement avec le contenu Markdown de la section, sans le titre de la section \
-(il est ajouté automatiquement) et sans phrase d'introduction du type « Voici la section ».
-- Sous-titres à partir du niveau 3 (###).
-- Chaque affirmation technique porte une citation de la forme [chemin/fichier.ext:L10-L42] \
-(chemin relatif à la racine du dépôt, numéros de lignes tels qu'affichés par read_file). \
-Ne cite que des lignes que tu as réellement lues. Respecte ce format à la lettre, préfixe L \
-compris, une seule plage par paire de crochets.
-- Quand une information est absente, ambiguë ou déduite sans preuve directe, signale-le \
-sur une ligne dédiée : `> ⚠️ **Incertain** : <ce qui manque ou ce qui est supposé>`.
-- Les diagrammes sont en Mermaid, dans un bloc ```mermaid, avec une syntaxe valide \
-(identifiants de nœuds sans espaces ni accents, libellés entre guillemets doubles).
-- Sois précis et concret : noms de modules, de classes, de fonctions, de variables \
-d'environnement, formats de données.
-- Vise une section dense de 150 lignes au plus : va à l'essentiel, sans recopier de longs \
-extraits de code.
-"""
 
 # Bloc commun à toutes les sections d'un run : placé dans le prompt système, il forme avec
 # les consignes un préfixe identique d'une section à l'autre, donc lisible depuis le cache.
@@ -121,25 +96,42 @@ class SectionDraft:
     continuations: int = 0
 
 
-def build_model(settings: Settings) -> LiteLLMModel:
+def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
     client_args: dict = {}
     if settings.llm_api_key:
         client_args["api_key"] = settings.llm_api_key
     if settings.llm_api_base:
         client_args["api_base"] = settings.llm_api_base
     config: dict = {"model_id": settings.llm_model, "params": {"max_tokens": settings.llm_max_tokens}}
+    metadata = runctx.llm_metadata(generation) if settings.llm_trace_metadata else {}
+    if metadata:
+        # Derrière le proxy LiteLLM : range l'appel dans la session et la trace Langfuse du run.
+        config["params"]["extra_body"] = {"metadata": metadata}
+        headers = runctx.llm_headers()
+        if headers:
+            config["params"]["extra_headers"] = headers
     if settings.prompt_cache:
         # Strands pose les points de cache (outils, prompt système, conversation) quand le
         # modèle les accepte, et ne fait rien sinon.
         # Derrière une passerelle (OpenRouter, proxy LiteLLM), "auto" ne reconnaît pas le
         # modèle : pour Claude on demande explicitement les points de cache au format Anthropic.
-        strategy = "anthropic" if "claude" in settings.llm_model.lower() else "auto"
+        # PROMPT_CACHE_STRATEGY tranche quand le nom du modèle n'est qu'un alias du proxy.
+        names = f"{settings.llm_model} {settings.llm_model_label}".lower()
+        strategy = settings.prompt_cache_strategy or ("anthropic" if "claude" in names else "auto")
         config["cache_config"] = CacheConfig(strategy=strategy)
+        if strategy == "anthropic":
+            # Derrière la passerelle, l'identifiant n'est qu'un alias (`openai/spec-writer`) : Strands ne
+            # peut pas deviner que le modèle accepte les points de cache, il faut le lui déclarer.
+            # Sans cela aucun point n'est posé et tout le contexte du dépôt est refacturé à chaque appel.
+            config["model_info"] = ModelInfo(capabilities=ModelCapabilities(prompt_caching="cache_points"))
     return LiteLLMModel(client_args=client_args, **config)
 
 
 def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None) -> list:
     @tool
+    @tracing.bound
+    @live.tool_events
+    @observe(as_type="tool", capture_output=False)
     def list_dir(path: str = ".", depth: int = 2) -> str:
         """Liste l'arborescence d'un dossier du dépôt.
 
@@ -150,6 +142,12 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return _safe(lambda: explorer.list_dir(path, depth))
 
     @tool
+
+    @tracing.bound
+
+    @live.tool_events
+
+    @observe(as_type="tool", capture_output=False)
     def read_file(path: str, start_line: int = 1, end_line: int = 0) -> str:
         """Lit un fichier texte du dépôt, avec les numéros de ligne (400 lignes au plus par appel).
 
@@ -161,6 +159,12 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return _safe(lambda: explorer.read_file(path, start_line, end_line or None))
 
     @tool
+
+    @tracing.bound
+
+    @live.tool_events
+
+    @observe(as_type="tool", capture_output=False)
     def read_files(requests: list[dict]) -> str:
         """Lit plusieurs passages en un seul appel. À préférer à plusieurs read_file successifs.
 
@@ -179,6 +183,12 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return "\n\n".join(parts) or "Aucune requête."
 
     @tool
+
+    @tracing.bound
+
+    @live.tool_events
+
+    @observe(as_type="tool", capture_output=False)
     def find_files(glob: str) -> str:
         """Cherche des fichiers par motif glob, par exemple "*.py" ou "src/*/models/*.ts".
 
@@ -188,6 +198,12 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         return _safe(lambda: explorer.find_files(glob))
 
     @tool
+
+    @tracing.bound
+
+    @live.tool_events
+
+    @observe(as_type="tool", capture_output=False)
     def search_code(pattern: str, glob: str = "") -> str:
         """Cherche une expression régulière (insensible à la casse) dans les fichiers texte du dépôt.
 
@@ -202,6 +218,12 @@ def build_tools(explorer: RepoExplorer, index_entries: list[dict] | None = None)
         by_path = {entry["path"]: entry for entry in index_entries}
 
         @tool
+
+        @tracing.bound
+
+        @live.tool_events
+
+        @observe(as_type="tool", capture_output=False)
         def file_symbols(paths: list[str]) -> str:
             """Liste tous les symboles de fichiers du dépôt (classes, fonctions, titres) avec leurs lignes.
 
@@ -252,7 +274,7 @@ def build_system_prompt(
         extensions=", ".join(f"{ext} ({n})" for ext, n in overview.get("top_extensions", [])),
         body=body,
     )
-    return [{"text": SYSTEM_PROMPT.format(language=language)}, {"text": context}]
+    return [{"text": prompts.render(prompts.SECTION_SYSTEM, language=language)}, {"text": context}]
 
 
 def _last_assistant_text(agent: Agent) -> str:
@@ -295,10 +317,12 @@ def make_agent(
     repo_pack: str = "",
     code_only: bool = False,
     index_entries: list[dict] | None = None,
+    generation: str = "rédaction",
+    callback_handler: Callable[..., None] | None = None,
 ) -> Agent:
     """Agent de rédaction. Le relecteur le réutilise : même préfixe de prompt, donc même cache."""
     return Agent(
-        model=build_model(settings),
+        model=build_model(settings, generation),
         tools=build_tools(explorer, index_entries),
         system_prompt=build_system_prompt(
             language=language,
@@ -309,7 +333,7 @@ def make_agent(
             repo_pack=repo_pack,
             code_only=code_only,
         ),
-        callback_handler=None,
+        callback_handler=callback_handler,
     )
 
 
@@ -320,6 +344,7 @@ def agent_usage(agent: Agent) -> tuple[dict, int]:
     return usage, tool_calls
 
 
+@observe(name="agent de rédaction", as_type="agent", capture_input=False, capture_output=False)
 def write_section(
     settings: Settings,
     explorer: RepoExplorer,
@@ -353,6 +378,9 @@ def write_section(
         instructions=instructions or "(aucune consigne : couvre le sujet annoncé par le titre)",
         extra=extra,
     )
+    # Suivi en direct : le texte part vers l'écran au fur et à mesure que le modèle l'écrit.
+    stream = live.text_stream()
+    live.emit("scope_start", title=title, regeneration=bool(feedback))
     agent = make_agent(
         settings,
         explorer,
@@ -364,12 +392,24 @@ def write_section(
         repo_pack=repo_pack,
         code_only=code_only,
         index_entries=index_entries,
+        callback_handler=stream,
     )
-    text, continuations = run_with_continuation(agent, prompt)
+    tracing.annotate(
+        input={"title": title, "instructions": instructions, "feedback": feedback},
+        metadata={"context_mode": context_mode, "language": language},
+    )
+    try:
+        text, continuations = run_with_continuation(agent, prompt)
+    except Exception as exc:
+        stream.flush()
+        live.emit("scope_end", ok=False, message=str(exc)[:300])
+        raise
+    stream.flush()
     usage, tool_calls = agent_usage(agent)
-    return SectionDraft(
-        markdown=clean_section(text, title), usage=usage, tool_calls=tool_calls, continuations=continuations
-    )
+    markdown = clean_section(text, title)
+    live.emit("scope_end", ok=True, tool_calls=tool_calls)
+    tracing.annotate(output=markdown, metadata={"tool_calls": tool_calls, "continuations": continuations, **usage})
+    return SectionDraft(markdown=markdown, usage=usage, tool_calls=tool_calls, continuations=continuations)
 
 
 def clean_section(markdown: str, title: str) -> str:

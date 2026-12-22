@@ -22,9 +22,11 @@ from pathlib import Path
 
 import litellm
 
+from . import prompts, runctx
 from .config import Settings
 from .repo import RepoExplorer
 from .template import slugify
+from .tracing import observe
 
 SKIP_SUFFIXES = (".lock", ".svg", ".min.js", ".min.css", ".map", ".snap", ".ipynb")
 MAX_FILE_BYTES = 400_000
@@ -58,20 +60,6 @@ _KINDS = (
 _BODY_STOP = ("function", "method", "constructor", "lambda", "arrow_function", "closure")
 _IDENT_TYPES = {"identifier", "type_identifier", "property_identifier", "field_identifier", "constant"}
 _NAME_FIELDS = ("name", "type")
-
-ROLES_SYSTEM = """Tu décris les fichiers d'un dépôt pour en dresser la carte. Pour chaque fichier, \
-on te donne son chemin, ses premières lignes et ses symboles principaux. Écris une phrase \
-factuelle de 25 mots au plus qui dit à quoi sert le fichier. N'invente rien : si le contenu ne \
-suffit pas, décris ce qui est visible.
-
-Réponds uniquement avec un objet JSON : {"roles": {"chemin exact": "phrase", ...}}. \
-Rédige en {language}."""
-
-OVERVIEW_SYSTEM = """Tu rédiges la vue d'ensemble technique d'un dépôt à partir de la carte de \
-ses fichiers (chemin, rôle, symboles principaux, fichiers qui l'utilisent). En 60 lignes au plus, \
-en Markdown, en {language} : objectif du projet, découpage en modules et rôle de chacun, flux \
-principaux entre modules, points d'entrée, outillage. Cite les chemins des fichiers. N'invente rien."""
-
 
 def index_prefix(repo: str, zip_path: Path) -> str:
     """Préfixe S3 de l'index, lié au contenu exact du zip."""
@@ -244,6 +232,7 @@ def scan_file(explorer: RepoExplorer, path: str) -> tuple[dict, set[str]]:
     return entry, idents
 
 
+@observe(name="carte tree-sitter", capture_input=False, capture_output=False)
 def scan_repo(explorer: RepoExplorer) -> list[dict]:
     """Carte brute du dépôt : symboles, liens entre fichiers et rang, sans appel à un modèle."""
     entries: list[dict] = []
@@ -313,8 +302,16 @@ def link_files(entries: list[dict], idents: dict[str, set[str]]) -> None:
 # -- appels au modèle -----------------------------------------------------------
 
 
-def _complete(settings: Settings, model: str, system: str, user: str, max_tokens: int) -> tuple[str, dict]:
+def _complete(
+    settings: Settings, model: str, system: str, user: str, max_tokens: int, generation: str = "appel"
+) -> tuple[str, dict]:
     kwargs: dict = {}
+    metadata = runctx.llm_metadata(generation) if settings.llm_trace_metadata else {}
+    if metadata:
+        kwargs["extra_body"] = {"metadata": metadata}
+        headers = runctx.llm_headers()
+        if headers:
+            kwargs["extra_headers"] = headers
     if settings.llm_api_key:
         kwargs["api_key"] = settings.llm_api_key
     if settings.llm_api_base:
@@ -354,8 +351,9 @@ def _role_block(entry: dict) -> str:
 
 
 def _roles_call(settings: Settings, batch: list[dict]) -> tuple[dict[str, str], dict]:
-    system = ROLES_SYSTEM.replace("{language}", settings.language)
-    text, usage = _complete(settings, settings.llm_model_index, system, "\n\n".join(map(_role_block, batch)), 4000)
+    system = prompts.render(prompts.INDEX_ROLES, language=settings.language)
+    user = "\n\n".join(map(_role_block, batch))
+    text, usage = _complete(settings, settings.llm_model_index, system, user, 4000, "rôles des fichiers")
     try:
         raw = parse_json(text).get("roles") or {}
     except (ValueError, json.JSONDecodeError):
@@ -365,6 +363,7 @@ def _roles_call(settings: Settings, batch: list[dict]) -> tuple[dict[str, str], 
     return roles, usage
 
 
+@observe(name="rôles des fichiers", capture_input=False, capture_output=False)
 def describe_files(settings: Settings, entries: list[dict], known_roles: dict[str, str]) -> dict:
     """Donne un rôle à chaque fichier. `known_roles` (empreinte -> rôle) évite de refaire l'inchangé.
 
@@ -391,7 +390,7 @@ def describe_files(settings: Settings, entries: list[dict], known_roles: dict[st
 
     if batches:
         with ThreadPoolExecutor(max_workers=ROLE_WORKERS) as pool:
-            for batch, (roles, counts, attempts) in zip(batches, pool.map(run, batches)):
+            for batch, (roles, counts, attempts) in zip(batches, pool.map(runctx.carry(run), batches)):
                 add_usage(usage, counts)
                 calls += attempts
                 for entry in batch:
@@ -404,10 +403,12 @@ def describe_files(settings: Settings, entries: list[dict], known_roles: dict[st
     return {"usage": usage, "calls": calls, "described": len(todo), "reused": reused}
 
 
+@observe(name="vue d'ensemble du dépôt", capture_input=False, capture_output=False)
 def build_overview(settings: Settings, repo: str, entries: list[dict]) -> tuple[str, dict]:
-    system = OVERVIEW_SYSTEM.replace("{language}", settings.language)
+    system = prompts.render(prompts.INDEX_OVERVIEW, language=settings.language)
     catalog = render_catalog(entries, max_chars=90_000)
-    return _complete(settings, settings.llm_model, system, f"Dépôt : {repo}\n\n{catalog}", 4000)
+    user = f"Dépôt : {repo}\n\n{catalog}"
+    return _complete(settings, settings.llm_model, system, user, 4000, "vue d'ensemble")
 
 
 # -- rendu ----------------------------------------------------------------------
