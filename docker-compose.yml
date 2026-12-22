@@ -230,7 +230,8 @@ services:
 
   # --- Langfuse : traces des appels au modèle et gestion des prompts -----------------
   clickhouse:
-    image: clickhouse/clickhouse-server:25.8
+    # Langfuse 4 demande ClickHouse 25.12 au minimum ; version de son docker compose de référence.
+    image: clickhouse/clickhouse-server:26.3
     user: "101:101"
     environment:
       CLICKHOUSE_DB: default
@@ -256,7 +257,7 @@ services:
       retries: 20
 
   langfuse-worker:
-    image: langfuse/langfuse-worker:3
+    image: langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4}
     depends_on: &langfuse-depends
       db-init:
         condition: service_completed_successfully
@@ -270,7 +271,7 @@ services:
     restart: unless-stopped
 
   langfuse-web:
-    image: langfuse/langfuse:3
+    image: langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4}
     depends_on: *langfuse-depends
     environment: *langfuse-env
     ports:

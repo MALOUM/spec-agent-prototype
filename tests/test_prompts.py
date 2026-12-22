@@ -150,3 +150,16 @@ def test_model_carries_trace_metadata_only_when_enabled(monkeypatch):
     with runctx.bind("run-3", "rédaction"):
         config = build_model(load_settings()).get_config()
     assert "extra_body" not in config["params"] and config["cache_config"].strategy == "auto"
+
+
+def test_gateway_alias_declares_cache_points(monkeypatch):
+    """Derrière la passerelle, l'alias ne dit pas quel modèle répond : la stratégie doit le déclarer."""
+    monkeypatch.setenv("LLM_MODEL", "openai/spec-writer")
+    monkeypatch.setenv("PROMPT_CACHE_STRATEGY", "anthropic")
+    model = build_model(load_settings())
+    assert model.model_info.capabilities.prompt_caching == "cache_points"
+    request = model.format_request([{"role": "user", "content": [{"text": "salut"}]}], None, [{"text": "consignes"}])
+    assert request["messages"][0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+    monkeypatch.setenv("PROMPT_CACHE_STRATEGY", "")
+    assert "model_info" not in build_model(load_settings()).get_config()

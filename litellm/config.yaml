@@ -22,10 +22,10 @@ model_list:
 
 litellm_settings:
   # Chaque appel, réussi ou non, est envoyé à Langfuse (LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY,
-  # LANGFUSE_SECRET_KEY). Le worker joint à chaque requête la session (le run), la trace (la tâche)
-  # et des étiquettes.
-  success_callback: ["langfuse"]
-  failure_callback: ["langfuse"]
+  # LANGFUSE_SECRET_KEY) par OpenTelemetry : Langfuse 4 n'accepte plus l'ancienne ingestion par
+  # lots du callback « langfuse ». Le worker joint à chaque requête la session (le run), la trace
+  # et l'observation parente (`existing_trace_id`, `parent_observation_id`) et des étiquettes.
+  callbacks: ["langfuse_otel"]
   # Sans cela, chaque trace reçoit aussi une étiquette « User-Agent: … » sans intérêt ici.
   disable_add_user_agent_to_request_tags: true
   # Un échec est rejoué par Hatchet au niveau de la tâche : pas de double reprise ici.

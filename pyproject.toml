@@ -10,7 +10,7 @@ dependencies = [
     "pydantic>=2.9",
     "httpx>=0.27",
     # Tracing : décorateur @observe et export OpenTelemetry vers Langfuse.
-    "langfuse>=4,<6",
+    "langfuse>=5.3,<6",
     "opentelemetry-exporter-otlp-proto-http>=1.30",
     # Fil d'activité en direct (flux Redis par run).
     "redis>=5",

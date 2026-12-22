@@ -309,6 +309,9 @@ def _complete(
     metadata = runctx.llm_metadata(generation) if settings.llm_trace_metadata else {}
     if metadata:
         kwargs["extra_body"] = {"metadata": metadata}
+        headers = runctx.llm_headers()
+        if headers:
+            kwargs["extra_headers"] = headers
     if settings.llm_api_key:
         kwargs["api_key"] = settings.llm_api_key
     if settings.llm_api_base:

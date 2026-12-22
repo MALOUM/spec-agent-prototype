@@ -92,6 +92,17 @@ def carry(func: Callable[[T], R]) -> Callable[[T], R]:
     return tracing.carry_context(wrapper)
 
 
+def llm_headers() -> dict:
+    """En-tête W3C `traceparent` : le proxy LiteLLM journalise l'appel sous l'observation en cours.
+
+    C'est le seul rattachement que Langfuse 4 honore pour un appel envoyé par OpenTelemetry.
+    """
+    from . import tracing
+
+    ids = tracing.current_ids() if current().run_id else None
+    return {"traceparent": f"00-{ids[0]}-{ids[1]}-01"} if ids else {}
+
+
 def llm_metadata(generation: str) -> dict:
     """Champs lus par le proxy LiteLLM pour ranger l'appel dans Langfuse.
 
@@ -111,10 +122,9 @@ def llm_metadata(generation: str) -> dict:
     ids = tracing.current_ids()
     if ids:
         # Tracing actif dans le code : l'appel devient une génération sous l'observation en
-        # cours, dans la trace du run. Le proxy ne touche pas aux champs de la trace.
+        # cours, dans la trace du run. Le rattachement passe par l'en-tête `traceparent`
+        # (voir `llm_headers`) ; le proxy ne touche pas aux champs de la trace.
         return {
-            "existing_trace_id": ids[0],
-            "parent_observation_id": ids[1],
             "session_id": context.run_id,
             "generation_name": generation,
             "tags": ["spec-agent", context.step],

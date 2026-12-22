@@ -108,9 +108,12 @@ def test_observe_imbrique_les_fonctions_sous_la_tache(spans):
 def test_les_appels_au_modele_sont_rattaches_a_l_observation_en_cours(spans):
     with tracing.task("run-1", "relecture"), runctx.bind("run-1", "relecture", repo="a/b"):
         metadata = runctx.llm_metadata("contrôle des citations")
+        headers = runctx.llm_headers()
         ids = tracing.current_ids()
-    assert metadata["existing_trace_id"] == tracing.run_trace_id("run-1") == ids[0]
-    assert metadata["parent_observation_id"] == ids[1]
+    assert runctx.llm_headers() == {}  # hors de toute tâche : aucun en-tête
+    assert ids[0] == tracing.run_trace_id("run-1")
+    assert headers == {"traceparent": f"00-{ids[0]}-{ids[1]}-01"}
+    assert "existing_trace_id" not in metadata and metadata["session_id"] == "run-1"
     assert metadata["session_id"] == "run-1"
     assert "trace_id" not in metadata and "trace_name" not in metadata
 

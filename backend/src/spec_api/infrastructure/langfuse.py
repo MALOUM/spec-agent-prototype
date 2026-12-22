@@ -18,6 +18,8 @@ from spec_api.domain.prompts import APP_TAG, PromptSummary, PromptVersion
 from spec_api.infrastructure.tracing import run_trace_id
 
 PRODUCTION = "production"
+# Pages d'observations lues pour le résumé d'un run (1000 par page).
+SUMMARY_MAX_PAGES = 20
 
 
 def _config(raw: Any) -> tuple[str, list[str]]:
@@ -121,26 +123,38 @@ class LangfuseClient:
     # -- traces -------------------------------------------------------------------
 
     async def run_summary(self, run_id: str) -> TraceSummary | None:
-        """Les appels au modèle d'un run sont regroupés dans une session Langfuse du même nom."""
+        """Traces et coût d'un run : ses observations sont rangées dans une session Langfuse du même nom.
+
+        Langfuse 4 n'a plus de table des traces : on lit les observations de la session (API v2, la
+        seule en temps réel) et on compte les traces distinctes.
+        """
         if not self._enabled:
             return None
+        trace_ids: set[str] = set()
+        cost = 0.0
+        cursor: str | None = None
         try:
-            data = await self._request(
-                "GET", "/api/public/traces", params={"sessionId": run_id, "limit": 100}
-            )
+            for _ in range(SUMMARY_MAX_PAGES):
+                params: dict[str, Any] = {"sessionId": run_id, "fields": "core,usage", "limit": 1000}
+                if cursor:
+                    params["cursor"] = cursor
+                data = await self._request("GET", "/api/public/v2/observations", params=params)
+                for observation in data.get("data") or []:
+                    if observation.get("traceId"):
+                        trace_ids.add(str(observation["traceId"]))
+                    cost += float(observation.get("totalCost") or 0)
+                cursor = (data.get("meta") or {}).get("cursor")
+                if not cursor:
+                    break
         except (UpstreamError, NotFoundError):
             return None
-        traces = data.get("data") or []
-        meta = data.get("meta") or {}
-        # Tant que Langfuse n'a pas fusionné ses écritures, `totalItems` compte plusieurs fois une
-        # même trace : sur une seule page, le nombre de traces reçues fait foi.
-        total = len(traces) if int(meta.get("totalPages") or 1) <= 1 else int(meta.get("totalItems") or 0)
-        cost = sum(float(trace.get("totalCost") or 0) for trace in traces)
         url = f"{self._public_url}/project/{self._project_id}/sessions/{quote(run_id, safe='')}"
         trace_url = ""
-        if any(trace.get("id") == run_trace_id(run_id) for trace in traces):
+        if run_trace_id(run_id) in trace_ids:
             trace_url = f"{self._public_url}/project/{self._project_id}/traces/{run_trace_id(run_id)}"
-        return TraceSummary(traces=total, total_cost_usd=round(cost, 6), url=url, trace_url=trace_url)
+        return TraceSummary(
+            traces=len(trace_ids), total_cost_usd=round(cost, 6), url=url, trace_url=trace_url
+        )
 
     async def ping(self) -> str:
         data = await self._request("GET", "/api/public/health")

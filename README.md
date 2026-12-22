@@ -109,7 +109,7 @@ Le worker n'appelle que trois alias, `spec-writer`, `spec-indexer` et `spec-revi
 
 - **Tracing dans le code (worker)** : `src/spec_agent/tracing.py` initialise le SDK Langfuse, qui repose sur OpenTelemetry. Les fonctions portent le décorateur `@observe` : agent de rédaction et agent de correction (`agent`), outils de lecture du dépôt (`tool`), contrôle des citations et cohérence entre sections (`evaluator`), analyse Mermaid (`guardrail`), pack Repomix et carte du dépôt (`span`). Chaque tâche Hatchet ouvre l'observation racine de son étape.
 - **Une trace par run** : toutes les étapes d'un run tombent dans la même trace Langfuse, dont l'identifiant est dérivé du `run_id`, et dans la session du run. Une régénération a sa propre trace dans cette session. L'onglet Rapport d'un run ouvre directement sa trace.
-- **Appels au modèle** : ils sont journalisés par LiteLLM, qui connaît le coût réel, et rattachés à l'observation en cours (`existing_trace_id`, `parent_observation_id`). On lit donc dans l'ordre : étape, agent, outils et générations.
+- **Appels au modèle** : ils sont journalisés par LiteLLM, qui connaît le coût réel, et rattachés à l'observation en cours par l'en-tête W3C `traceparent` joint à chaque appel (la passerelle envoie ses générations à Langfuse en OpenTelemetry, rappel `langfuse_otel`). On lit donc dans l'ordre : étape, agent, outils et générations.
 - **Données capturées** : aucune entrée ni sortie n'est relevée automatiquement, car les fonctions reçoivent la configuration et de gros volumes de code. Chaque observation choisit ce qu'elle expose (titre et consignes d'une section, arguments d'un outil, verdicts).
 - **Autres réglages** : `TRACE_STRANDS_SPANS=true` ajoute les spans OpenTelemetry natifs de Strands (ils répètent alors outils et générations). `OTEL_EXPORTER_OTLP_ENDPOINT` double les spans du worker vers un autre collecteur et active le tracing OpenTelemetry de l'API (requêtes HTTP et appels sortants ; les journaux portent alors `trace_id`). Sans clés Langfuse, le tracing du worker est coupé.
 - **API** : journaux JSON avec identifiant de requête (repris par nginx et renvoyé dans `X-Request-ID`), métriques Prometheus sur `/metrics` (accessible dans le réseau Docker seulement), sondes `/healthz` et `/readyz`.
@@ -313,7 +313,8 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `MAX_UPLOAD_MB` | Taille maximale d'une archive déposée | `200` |
 | `LITELLM_MASTER_KEY` | Clé de la passerelle LiteLLM | `sk-spec-agent-dev` |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Clés du projet Langfuse créé au démarrage | valeurs de développement |
-| `PROMPT_CACHE_STRATEGY` | Stratégie de cache de prompt à forcer (`anthropic`) ; vide : déduite du modèle | (vide) |
+| `PROMPT_CACHE_STRATEGY` | Stratégie de cache de prompt à forcer. Mettre `anthropic` pour un modèle Claude : derrière la passerelle, le worker ne voit qu'un alias et ne pose aucun point de cache sans ce réglage | (vide) |
+| `LANGFUSE_IMAGE_TAG` | Version des images Langfuse (serveur et worker) | `4` |
 | `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `16000` |
 | `GITHUB_TOKEN` | Token pour les repos privés | (vide) |
 | `SPEC_LANGUAGE` | Langue de rédaction | `français` |
@@ -360,7 +361,8 @@ cd frontend && npm ci && npm run lint && npm test && npm run build      # fronte
 ## Limites du prototype
 
 - Application : deux rôles seulement (administrateur, membre), tous les membres voient tous les runs ; pas de SSO ni de double authentification ; la limitation des tentatives de connexion est en mémoire (une seule instance d'API).
-- Non vérifié avec un vrai modèle depuis l'ajout de la passerelle : le cache de prompt à travers LiteLLM (régler `PROMPT_CACHE_STRATEGY=anthropic` s'il ne se déclenche pas) et le coût affiché par Langfuse.
+- Vérifié avec un vrai modèle (Claude Sonnet 5.5 via OpenRouter) à travers la passerelle : coût lu dans Langfuse, cache de prompt actif avec `PROMPT_CACHE_STRATEGY=anthropic` (sans ce réglage, tout le contexte est refacturé à chaque appel).
+- Langfuse 4 (ClickHouse 26.3) : au premier démarrage sur des volumes créés par Langfuse 3, les migrations s'appliquent seules et l'historique est repris en tâche de fond. L'ancienne API `GET /api/public/traces` n'existe plus, l'application lit `/api/public/v2/observations`. `LANGFUSE_IMAGE_TAG` permet d'épingler une version précise.
 - Langfuse ajoute ClickHouse et Redis : compter environ 4 Go de mémoire pour la pile complète.
 - La carte relie les fichiers par les noms employés, sans résoudre les imports : deux fonctions de même nom dans deux fichiers se confondent en partie. Les langages sans grammaire déclarée dans `index.py` n'ont pas de symboles, seulement un rôle.
 - La relecture ne recontrôle pas ses propres corrections, et son contrôle des citations est fait par un petit modèle : c'est un filtre, pas une preuve.

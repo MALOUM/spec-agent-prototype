@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from strands import Agent, tool
 from strands.models.litellm import LiteLLMModel
-from strands.models.model import CacheConfig
+from strands.models.model import CacheConfig, ModelCapabilities, ModelInfo
 from strands.types.exceptions import MaxTokensReachedException
 
 from . import live, prompts, runctx, tracing
@@ -107,6 +107,9 @@ def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
     if metadata:
         # Derrière le proxy LiteLLM : range l'appel dans la session et la trace Langfuse du run.
         config["params"]["extra_body"] = {"metadata": metadata}
+        headers = runctx.llm_headers()
+        if headers:
+            config["params"]["extra_headers"] = headers
     if settings.prompt_cache:
         # Strands pose les points de cache (outils, prompt système, conversation) quand le
         # modèle les accepte, et ne fait rien sinon.
@@ -116,6 +119,11 @@ def build_model(settings: Settings, generation: str = "agent") -> LiteLLMModel:
         names = f"{settings.llm_model} {settings.llm_model_label}".lower()
         strategy = settings.prompt_cache_strategy or ("anthropic" if "claude" in names else "auto")
         config["cache_config"] = CacheConfig(strategy=strategy)
+        if strategy == "anthropic":
+            # Derrière la passerelle, l'identifiant n'est qu'un alias (`openai/spec-writer`) : Strands ne
+            # peut pas deviner que le modèle accepte les points de cache, il faut le lui déclarer.
+            # Sans cela aucun point n'est posé et tout le contexte du dépôt est refacturé à chaque appel.
+            config["model_info"] = ModelInfo(capabilities=ModelCapabilities(prompt_caching="cache_points"))
     return LiteLLMModel(client_args=client_args, **config)
 
 
