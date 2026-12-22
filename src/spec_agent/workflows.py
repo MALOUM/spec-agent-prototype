@@ -198,8 +198,9 @@ def reassemble(input: SectionInput, ctx: Context) -> dict:
 class ChatInput(BaseModel):
     run_id: str
     turn_id: str
-    message: str
+    message: str = ""
     author: str = ""
+    comments: list[dict[str, str]] = []
 
 
 @hatchet.task(name="chat-turn", input_validator=ChatInput, execution_timeout=timedelta(minutes=45))
@@ -211,9 +212,9 @@ def chat_turn(input: ChatInput, ctx: Context) -> dict:
         "chat",
         trace_key=f"{input.run_id}:chat:{input.turn_id}",
         trace_name=f"chat {input.run_id}",
-        input={"message": input.message},
+        input={"message": input.message, "comments": input.comments},
     ):
-        reply = chat.run_turn(settings, storage, input.run_id, input.turn_id, input.message, input.author)
+        reply = chat.run_turn(settings, storage, input.run_id, input.turn_id, input.message, input.author, input.comments)
         tracing.annotate(output={"status": reply["status"], "sections": [c["id"] for c in reply["changed_sections"]]})
     ctx.log(f"Chat {input.turn_id} : {reply['status']}, {len(reply['changed_sections'])} section(s) modifiée(s)")
     return {"status": reply["status"], "changed_sections": reply["changed_sections"]}

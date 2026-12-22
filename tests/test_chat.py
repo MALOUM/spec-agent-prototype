@@ -215,3 +215,18 @@ def test_un_redacteur_lance_depuis_le_chat_garde_le_fil_de_sa_section(feed):
             live.emit("text", text="rédacteur")
     events = [json.loads(fields["e"]) for _, fields in feed.xrange(live.stream_key(RUN))]
     assert [e["scope"] for e in events] == ["chat:t1", "archi"]
+
+
+def test_les_passages_commentes_sont_transmis_a_l_agent():
+    notes = [{"section_id": "archi", "quote": "le worker lit S3", "comment": "Précise le format.", "prefix": "Puis ", "suffix": " et"}]
+    text = chat.request_text("", notes, {"archi": "Architecture"})
+    assert '<commentaire n="1" section="archi" titre="Architecture">' in text
+    assert "<avant>Puis </avant>" in text and "<passage>le worker lit S3</passage>" in text
+    assert "<demande>Précise le format.</demande>" in text and "edit_section" in text
+    assert chat.request_text("Bonjour", [], {}) == "Bonjour"
+    # Un tour fait seulement de commentaires se rejoue avec un contenu non vide.
+    history = [
+        {"turn_id": "t", "role": "user", "text": "", "comments": notes},
+        {"turn_id": "t", "role": "assistant", "text": "Corrigé."},
+    ]
+    assert "le worker lit S3" in chat.replay(history)[0]["content"][0]["text"]

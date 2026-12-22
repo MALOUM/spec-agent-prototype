@@ -150,8 +150,25 @@ class RegenerateIn(Input):
     feedback: str = Field(min_length=1, max_length=4000)
 
 
+class PassageCommentIn(Input):
+    section_id: str = Field(min_length=1, max_length=200)
+    quote: str = Field(min_length=1, max_length=2000)
+    comment: str = Field(min_length=1, max_length=4000)
+    prefix: str = Field(default="", max_length=200)
+    suffix: str = Field(default="", max_length=200)
+
+
 class ChatIn(Input):
-    message: str = Field(min_length=1, max_length=4000)
+    """Un message, des commentaires posés sur des passages surlignés, ou les deux."""
+
+    message: str = Field(default="", max_length=4000)
+    comments: list[PassageCommentIn] = Field(default_factory=list, max_length=10)
+
+
+class PassageCommentOut(BaseModel):
+    section_id: str
+    quote: str
+    comment: str
 
 
 class ChatActionOut(BaseModel):
@@ -178,6 +195,7 @@ class ChatMessageOut(BaseModel):
     error: str
     actions: list[ChatActionOut]
     changed_sections: list[ChatChangeOut]
+    comments: list[PassageCommentOut]
 
     @classmethod
     def of(cls, item: dict[str, Any]) -> ChatMessageOut:
@@ -192,6 +210,14 @@ class ChatMessageOut(BaseModel):
             text=str(item.get("text", "")),
             author=str(item.get("author", "")),
             at=str(item.get("at", "")),
+            comments=[
+                PassageCommentOut(
+                    section_id=str(c.get("section_id", "")),
+                    quote=str(c.get("quote", "")),
+                    comment=str(c.get("comment", "")),
+                )
+                for c in dicts("comments")
+            ],
             status=str(item.get("status", "done")),
             error=str(item.get("error", "")),
             actions=[

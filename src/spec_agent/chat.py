@@ -73,7 +73,8 @@ def replay(messages: list[dict]) -> list[dict]:
         changed = answer.get("changed_sections") or []
         if changed:
             text += "\n\n(Sections modifiées lors de ce tour : " + ", ".join(c["id"] for c in changed) + ")"
-        replayed.append({"role": "user", "content": [{"text": question["text"]}]})
+        asked = request_text(question.get("text", ""), question.get("comments") or [], {})
+        replayed.append({"role": "user", "content": [{"text": asked}]})
         replayed.append({"role": "assistant", "content": [{"text": text}]})
     return replayed
 
@@ -301,7 +302,45 @@ def answer(
     return text.strip(), _actions(agent.messages[replayed:]), changed, usage
 
 
-def run_turn(settings: Settings, storage: Storage, run_id: str, turn_id: str, message: str, author: str = "") -> dict:
+def request_text(message: str, comments: list[dict], titles: dict[str, str]) -> str:
+    """Ce que l'agent reçoit : le message, puis chaque passage surligné avec son commentaire.
+
+    Le passage vient du texte affiché, pas du Markdown : l'agent doit le retrouver dans la section
+    (le contexte avant et après lève l'ambiguïté quand le passage revient plusieurs fois).
+    """
+    if not comments:
+        return message
+    parts = [message] if message else []
+    parts.append(
+        "Le relecteur a surligné des passages de la spécification et les a commentés. Pour chacun : "
+        "lis la section avec `read_sections`, retrouve le passage (il est copié depuis le rendu, la mise en forme "
+        "Markdown peut différer), vérifie dans le code si besoin, puis corrige avec `edit_section` en ne touchant "
+        "qu'à ce passage et à ce que le commentaire demande. Ne réécris la section entière que si le commentaire "
+        "le réclame."
+    )
+    for number, item in enumerate(comments, 1):
+        section_id = item.get("section_id", "")
+        lines = [f"<commentaire n=\"{number}\" section=\"{section_id}\" titre=\"{titles.get(section_id, section_id)}\">"]
+        if item.get("prefix"):
+            lines.append(f"<avant>{item['prefix']}</avant>")
+        lines.append(f"<passage>{item.get('quote', '')}</passage>")
+        if item.get("suffix"):
+            lines.append(f"<apres>{item['suffix']}</apres>")
+        lines.append(f"<demande>{item.get('comment', '')}</demande>")
+        lines.append("</commentaire>")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def run_turn(
+    settings: Settings,
+    storage: Storage,
+    run_id: str,
+    turn_id: str,
+    message: str,
+    author: str = "",
+    comments: list[dict] | None = None,
+) -> dict:
     """Exécute un tour de chat et l'ajoute à l'historique. Rejouer un tour déjà répondu ne refait rien."""
     messages = load_history(storage, run_id)
     done = next((m for m in messages if m["role"] == "assistant" and m["turn_id"] == turn_id), None)
@@ -309,11 +348,14 @@ def run_turn(settings: Settings, storage: Storage, run_id: str, turn_id: str, me
         return done
     if not any(m["role"] == "user" and m["turn_id"] == turn_id for m in messages):
         messages.append({"id": f"{turn_id}-u", "turn_id": turn_id, "role": "user", "text": message, "author": author, "at": _now()})
+        if comments:
+            messages[-1]["comments"] = comments
         _save(storage, run_id, messages)
     previous = [m for m in messages if m["turn_id"] != turn_id]
 
     plan_data = storage.get_json(f"{run_prefix(run_id)}/plan.json")
     source = plan_data["source"]
+    request = request_text(message, comments or [], {s["id"]: s["title"] for s in plan_data.get("sections", [])})
     explorer = pipeline.local_repo(settings, storage, run_id, source["zip_key"])
     pinned = prompts.store(settings).resolve_all()
     reply: dict = {"id": f"{turn_id}-a", "turn_id": turn_id, "role": "assistant", "model": settings.llm_model_label}
@@ -321,7 +363,7 @@ def run_turn(settings: Settings, storage: Storage, run_id: str, turn_id: str, me
         live.emit("scope_start", title="Agent orchestrateur", turn=turn_id)
         try:
             text, actions, changed, usage = answer(
-                settings, storage, explorer, run_id=run_id, plan_data=plan_data, message=message, previous=previous
+                settings, storage, explorer, run_id=run_id, plan_data=plan_data, message=request, previous=previous
             )
             if changed:
                 live.status("Assemblage de la spécification…", state="running", key="assemble")

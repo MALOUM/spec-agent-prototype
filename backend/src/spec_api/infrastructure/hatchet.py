@@ -88,8 +88,16 @@ class HatchetWorkflowEngine:
         payload = {"run_id": run_id, "section_id": section_id, "feedback": feedback}
         return await self._create(REGENERATE_WORKFLOW, payload, {"run_id": run_id, "section_id": section_id})
 
-    async def start_chat(self, *, run_id: str, turn_id: str, message: str, author: str) -> str:
-        payload = {"run_id": run_id, "turn_id": turn_id, "message": message, "author": author}
+    async def start_chat(
+        self, *, run_id: str, turn_id: str, message: str, author: str, comments: list[dict[str, str]]
+    ) -> str:
+        payload = {
+            "run_id": run_id,
+            "turn_id": turn_id,
+            "message": message,
+            "author": author,
+            "comments": comments,
+        }
         return await self._create(CHAT_WORKFLOW, payload, {"run_id": run_id, "turn_id": turn_id})
 
     async def get_state(self, workflow_run_id: str) -> WorkflowState:

@@ -17,6 +17,7 @@ from spec_api.domain.errors import (
     UpstreamError,
 )
 from spec_api.domain.runs import (
+    PassageComment,
     Regeneration,
     Run,
     RunStatus,
@@ -26,6 +27,7 @@ from spec_api.domain.runs import (
     check_chat_message,
     check_feedback,
     check_language,
+    check_passage_comments,
     check_ref,
     check_run_id,
     check_section_id,
@@ -448,6 +450,7 @@ class RunUseCases:
                     "turn_id": turn_id,
                     "role": "user",
                     "text": str(pending.get("message", "")),
+                    "comments": pending.get("comments") or [],
                     "author": str(pending.get("author", "")),
                     "at": str(pending.get("at", "")),
                 }
@@ -482,9 +485,14 @@ class RunUseCases:
     async def chat(self, run_id: str) -> ChatView:
         return await self._chat_state(await self._load(run_id))
 
-    async def chat_send(self, actor: User, run_id: str, message: str) -> ChatView:
+    async def chat_send(
+        self, actor: User, run_id: str, message: str, comments: list[PassageComment] | None = None
+    ) -> ChatView:
         run = await self._load(run_id)
-        message = check_chat_message(message)
+        message = check_chat_message(message, optional=bool(comments))
+        plan = await self._store.get_json(f"{run.prefix}/plan.json")
+        known = {s["id"] for s in (plan or {}).get("sections") or []} if isinstance(plan, dict) else set()
+        notes = [c.as_dict() for c in check_passage_comments(comments or [], known)]
         await self._refresh(run)
         if run.status is not RunStatus.COMPLETED:
             raise ConflictError("L'agent ne peut affiner la spécification qu'une fois le run terminé.")
@@ -494,12 +502,13 @@ class RunUseCases:
             raise ConflictError("L'agent répond déjà à un message sur ce run.")
         turn_id = self._tokens.new_id()
         workflow_run_id = await self._engine.start_chat(
-            run_id=run.id, turn_id=turn_id, message=message, author=actor.display_name
+            run_id=run.id, turn_id=turn_id, message=message, author=actor.display_name, comments=notes
         )
         pending = {
             "turn_id": turn_id,
             "workflow_run_id": workflow_run_id,
             "message": message,
+            "comments": notes,
             "author": actor.display_name,
             "at": self._clock.now().isoformat(timespec="seconds"),
         }

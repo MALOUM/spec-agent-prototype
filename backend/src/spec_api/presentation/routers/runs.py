@@ -15,6 +15,7 @@ from spec_api.application.auth import AuthContext
 from spec_api.application.ports import ActivityFeed
 from spec_api.application.runs import RunUseCases
 from spec_api.domain.errors import InvalidInputError
+from spec_api.domain.runs import PassageComment
 from spec_api.infrastructure.observability import CHAT_TURNS, REGENERATIONS, RUNS_CREATED
 from spec_api.infrastructure.settings import Settings
 from spec_api.presentation.schemas import (
@@ -177,7 +178,13 @@ async def get_chat(run_id: str, context: FromDishka[AuthContext], runs: FromDish
 async def post_chat(
     run_id: str, body: ChatIn, context: FromDishka[AuthContext], runs: FromDishka[RunUseCases]
 ) -> ChatOut:
-    view = await runs.chat_send(context.user, run_id, body.message)
+    comments = [
+        PassageComment(
+            section_id=c.section_id, quote=c.quote, comment=c.comment, prefix=c.prefix, suffix=c.suffix
+        )
+        for c in body.comments
+    ]
+    view = await runs.chat_send(context.user, run_id, body.message, comments)
     CHAT_TURNS.inc()
     return ChatOut.of(view)
 

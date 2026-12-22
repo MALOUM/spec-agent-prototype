@@ -18,6 +18,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { ChatButton, ChatPanel } from "../components/ChatPanel";
 import { LiveActivity, ScopeStream } from "../components/LiveActivity";
 import { Markdown } from "../components/Markdown";
+import { PassageCommenter } from "../components/PassageCommenter";
 import { SourcePanel } from "../components/SourcePanel";
 import { isActive, RunStatusBadge, STEP_LABELS, StepIcon } from "../components/status";
 import { useToast } from "../components/toast";
@@ -40,6 +41,7 @@ import {
   Textarea,
 } from "../components/ui";
 import { useActivity } from "../hooks/useActivity";
+import type { PassageNote } from "../lib/passage";
 import type { ActivityState } from "../lib/activity";
 import { api, ApiError } from "../lib/api";
 import type { Citation } from "../lib/citations";
@@ -350,12 +352,21 @@ function SpecView({
   regenerating,
   activity,
   live,
+  notes,
+  canSendNote,
+  onSendNote,
+  onKeepNote,
 }: {
   detail: RunDetail;
   regenerating: Map<string, Regeneration>;
   activity: ActivityState;
   /** Une régénération ou un tour de chat est en cours : une section peut être en train d'être réécrite. */
   live: boolean;
+  /** Commentaires posés sur des passages, gardés pour un envoi groupé. */
+  notes: PassageNote[];
+  canSendNote: boolean;
+  onSendNote: (note: PassageNote) => void;
+  onKeepNote: (note: PassageNote) => void;
 }) {
   const runId = detail.run.id;
   const editable = detail.run.status === "completed";
@@ -439,7 +450,21 @@ function SpecView({
                   // Réécriture en cours : le nouveau texte s'affiche pendant que l'agent l'écrit.
                   <ScopeStream scope={liveScope} compact />
                 ) : section.markdown.trim() ? (
-                  <Markdown markdown={section.markdown} onCitation={setCitation} />
+                  editable ? (
+                    <PassageCommenter
+                      sectionId={section.id}
+                      sectionTitle={section.title}
+                      version={section.markdown}
+                      notes={notes.filter((note) => note.section_id === section.id)}
+                      canSend={canSendNote}
+                      onSend={onSendNote}
+                      onKeep={onKeepNote}
+                    >
+                      <Markdown markdown={section.markdown} onCitation={setCitation} />
+                    </PassageCommenter>
+                  ) : (
+                    <Markdown markdown={section.markdown} onCitation={setCitation} />
+                  )
                 ) : (
                   <p className="text-sm text-muted">Section vide.</p>
                 )}
@@ -662,6 +687,23 @@ function RunView({ runId }: { runId: string }) {
   const [chatChoice, setChatChoice] = useState<boolean | null>(null);
   const chatOpen = completed && (chatChoice ?? Boolean(chatPending));
   const [chatCitation, setChatCitation] = useState<Citation | null>(null);
+  // Commentaires posés sur des passages de la spec : envoyés seuls, ou gardés puis envoyés ensemble.
+  const [notes, setNotes] = useState<PassageNote[]>([]);
+  const sendNote = useMutation({
+    mutationFn: (note: PassageNote) => api.chatSend(runId, "", [note]),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["chat", runId], data);
+      setChatChoice(true);
+    },
+    onError: (error) => toast.error(error),
+  });
+  const keepNote = useCallback(
+    (note: PassageNote) => {
+      setNotes((current) => [...current, note].slice(-10));
+      setChatChoice(true);
+    },
+    [setNotes],
+  );
   const live = Boolean(
     detail &&
       (isActive(detail.run.status) || detail.regenerations.some((item) => isActive(item.status)) || chatPending),
@@ -825,7 +867,18 @@ function RunView({ runId }: { runId: string }) {
       </div>
 
       {tab === "suivi" && <Progress detail={detail} activity={activity} live={active} />}
-      {tab === "spec" && <SpecView detail={detail} regenerating={regenerating} activity={activity} live={live} />}
+      {tab === "spec" && (
+        <SpecView
+          detail={detail}
+          regenerating={regenerating}
+          activity={activity}
+          live={live}
+          notes={notes}
+          canSendNote={!chatPending && !sendNote.isPending && regenerating.size === 0}
+          onSendNote={sendNote.mutate}
+          onKeepNote={keepNote}
+        />
+      )}
       {tab === "rapport" && <Report detail={detail} />}
 
       <Dialog
@@ -856,6 +909,9 @@ function RunView({ runId }: { runId: string }) {
           chat={chatQuery.data}
           activity={activity}
           sections={detail.sections}
+          notes={notes}
+          onRemoveNote={(id) => setNotes((current) => current.filter((note) => note.id !== id))}
+          onNotesSent={() => setNotes([])}
           onClose={() => setChatChoice(false)}
           onCitation={setChatCitation}
           onOpenSection={openSection}

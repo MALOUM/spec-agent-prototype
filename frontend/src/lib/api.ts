@@ -1,3 +1,4 @@
+import type { PassageNote } from "./passage";
 // Client de l'API. Le cookie de session est HttpOnly : le navigateur l'envoie tout seul, ce code
 // n'y a jamais accès. Le jeton CSRF, lui, ne vit qu'en mémoire (jamais dans le stockage local).
 
@@ -197,8 +198,14 @@ export const api = {
       body: { feedback },
     }),
   chat: (id: string) => json<Chat>(`/runs/${encodeURIComponent(id)}/chat`),
-  chatSend: (id: string, message: string) =>
-    json<Chat>(`/runs/${encodeURIComponent(id)}/chat`, { method: "POST", body: { message } }),
+  chatSend: (id: string, message: string, notes: PassageNote[] = []) =>
+    json<Chat>(`/runs/${encodeURIComponent(id)}/chat`, {
+      method: "POST",
+      body: {
+        message,
+        comments: notes.map(({ section_id, quote, comment, prefix, suffix }) => ({ section_id, quote, comment, prefix, suffix })),
+      },
+    }),
   source: (id: string, path: string, start: number, end: number) =>
     json<SourceExcerpt>(`/runs/${encodeURIComponent(id)}/source`, { params: { path, start, end } }),
   traces: (id: string) => json<TraceSummary>(`/runs/${encodeURIComponent(id)}/traces`),

@@ -151,6 +151,8 @@ export interface ChatMessage {
   error: string;
   actions: ChatAction[];
   changed_sections: ChatChange[];
+  /** Passages surlignés de la spec, avec le commentaire du relecteur. */
+  comments: { section_id: string; quote: string; comment: string }[];
 }
 
 export interface Chat {

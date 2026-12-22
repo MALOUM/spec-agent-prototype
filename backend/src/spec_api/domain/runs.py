@@ -175,8 +175,62 @@ def check_language(language: str) -> str:
     return value
 
 
-def check_chat_message(message: str) -> str:
+MAX_CHAT_COMMENTS = 10
+MAX_QUOTE_CHARS = 2000
+QUOTE_CONTEXT_CHARS = 80
+
+
+@dataclass(frozen=True, slots=True)
+class PassageComment:
+    """Commentaire posé sur un passage surligné de la spec (ancrage par citation, comme le
+    `TextQuoteSelector` du W3C : le texte exact et un peu de ce qui l'entoure)."""
+
+    section_id: str
+    quote: str
+    comment: str
+    prefix: str = ""
+    suffix: str = ""
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "section_id": self.section_id,
+            "quote": self.quote,
+            "comment": self.comment,
+            "prefix": self.prefix,
+            "suffix": self.suffix,
+        }
+
+
+def check_passage_comments(comments: list[PassageComment], section_ids: set[str]) -> list[PassageComment]:
+    if len(comments) > MAX_CHAT_COMMENTS:
+        raise InvalidInputError(f"Trop de commentaires à la fois (plus de {MAX_CHAT_COMMENTS}).")
+    checked = []
+    for item in comments:
+        quote, comment = item.quote.strip(), item.comment.strip()
+        if item.section_id not in section_ids:
+            raise InvalidInputError("Un commentaire vise une section inconnue.")
+        if not quote or not comment:
+            raise InvalidInputError("Un commentaire doit porter un passage et un texte.")
+        if len(quote) > MAX_QUOTE_CHARS:
+            raise InvalidInputError(f"Passage surligné trop long (plus de {MAX_QUOTE_CHARS} caractères).")
+        if len(comment) > MAX_FEEDBACK_CHARS:
+            raise InvalidInputError(f"Commentaire trop long (plus de {MAX_FEEDBACK_CHARS} caractères).")
+        checked.append(
+            PassageComment(
+                section_id=item.section_id,
+                quote=quote,
+                comment=comment,
+                prefix=item.prefix[-QUOTE_CONTEXT_CHARS:],
+                suffix=item.suffix[:QUOTE_CONTEXT_CHARS],
+            )
+        )
+    return checked
+
+
+def check_chat_message(message: str, *, optional: bool = False) -> str:
     value = message.strip()
+    if not value and optional:
+        return ""
     if not value:
         raise InvalidInputError("Le message est vide.")
     if len(value) > MAX_FEEDBACK_CHARS:

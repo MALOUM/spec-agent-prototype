@@ -37,7 +37,8 @@ def decide_chat(messages: list[dict], system_text: str, tool_results: list[str])
     last_user = max(i for i, m in enumerate(messages) if m.get("role") == "user")
     results = [_text(m.get("content")) for m in messages[last_user + 1 :] if m.get("role") == "tool"]
     sections = re.findall(r"^- `([^`]+)` : (.+?) \(", system_text, re.MULTILINE)
-    wants_change = bool(CHANGE_WORDS.search(question)) and bool(sections)
+    commented = re.search(r'<commentaire n="1" section="([^"]+)"', question)
+    wants_change = (bool(CHANGE_WORDS.search(question)) or bool(commented)) and bool(sections)
 
     if not results:
         return {"tool": "search_code", "args": {"pattern": "^(class|def) ", "glob": "*.py"}}
@@ -49,7 +50,9 @@ def decide_chat(messages: list[dict], system_text: str, tool_results: list[str])
     cite = "`{0}` [{0}:L{1}-L{2}]".format(*header.groups()) if header else "le dépôt"
     if wants_change and len(results) == 2:
         target = next((sid for sid, title in sections if title.lower() in question.lower()), sections[0][0])
-        return {"tool": "rewrite_section", "args": {"section_id": target, "instructions": question}}
+        if commented:
+            target = commented.group(1)
+        return {"tool": "rewrite_section", "args": {"section_id": target, "instructions": question[-1500:]}}
     lines = [f"Réponse simulée, après lecture de {cite}."]
     if wants_change:
         lines += ["", f"J'ai fait réécrire la section concernée par l'agent rédacteur : {results[2]}"]
