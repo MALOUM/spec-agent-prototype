@@ -277,7 +277,7 @@ services:
     ports:
       - "3000:3000" # interface : admin@example.com / Admin123!!
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://$(hostname):3000/api/public/health || exit 1"]
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://$$HOSTNAME:3000/api/public/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 30
