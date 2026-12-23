@@ -76,7 +76,7 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
-function buildUrl(path: string, params?: RequestOptions["params"]): string {
+export function buildUrl(path: string, params?: RequestOptions["params"]): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params ?? {})) {
     if (value !== undefined && value !== "") query.set(key, String(value));
@@ -122,12 +122,18 @@ async function empty(path: string, options?: RequestOptions): Promise<void> {
   await send(path, options);
 }
 
-/** Dépôt d'un zip avec suivi de progression (fetch ne sait pas encore le faire à l'envoi). */
-function uploadZip(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<Upload> {
+/** Dépôt d'un fichier brut avec suivi de progression (fetch ne sait pas encore le faire à l'envoi). */
+export function uploadFile<T>(
+  path: string,
+  file: File,
+  contentType: string,
+  onProgress: (fraction: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", buildUrl("/uploads/repo-zip", { filename: file.name }));
-    xhr.setRequestHeader("Content-Type", "application/zip");
+    xhr.open("PUT", buildUrl(path, { filename: file.name }));
+    xhr.setRequestHeader("Content-Type", contentType);
     xhr.setRequestHeader("Accept", "application/json");
     if (csrfToken) xhr.setRequestHeader("X-CSRF-Token", csrfToken);
     xhr.upload.onprogress = (event) => {
@@ -136,24 +142,31 @@ function uploadZip(file: File, onProgress: (fraction: number) => void, signal?: 
     xhr.onerror = () => reject(new ApiError(0, "network", "Envoi interrompu. Vérifiez votre réseau."));
     xhr.onabort = () => reject(new DOMException("Envoi annulé", "AbortError"));
     xhr.onload = () => {
-      let body: { error?: { code?: string; message?: string } } & Partial<Upload> = {};
+      let body: { error?: { code?: string; message?: string } } = {};
       try {
         body = JSON.parse(xhr.responseText) as typeof body;
       } catch {
         /* réponse non JSON (proxy) */
       }
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(body as Upload);
+        resolve(body as T);
         return;
       }
       if (xhr.status === 401) onUnauthenticated?.();
-      const fallback = xhr.status === 413 ? "Archive trop volumineuse." : `Erreur ${xhr.status}`;
+      const fallback = xhr.status === 413 ? "Fichier trop volumineux." : `Erreur ${xhr.status}`;
       reject(new ApiError(xhr.status, body.error?.code ?? "error", body.error?.message ?? fallback));
     };
     signal?.addEventListener("abort", () => xhr.abort());
     xhr.send(file);
   });
 }
+
+function uploadZip(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<Upload> {
+  return uploadFile<Upload>("/uploads/repo-zip", file, "application/zip", onProgress, signal);
+}
+
+/** Appels bruts, pour les applications du portail qui gardent leurs propres routes (`apps/<id>/api.ts`). */
+export const http = { json, empty };
 
 export const api = {
   // -- session

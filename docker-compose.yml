@@ -19,6 +19,9 @@ x-app-env: &app-env
   LLM_MODEL: openai/spec-writer
   LLM_MODEL_INDEX: openai/spec-indexer
   LLM_MODEL_REVIEW: openai/spec-reviewer
+  # Agent QA : alias d'embeddings de la passerelle, seulement si EMBEDDING_MODEL est renseigné
+  # (sinon la recherche dans les documents reste lexicale).
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:+openai/spec-embedder}
   LLM_MODEL_LABEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
   LLM_MODEL_INDEX_LABEL: ${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
   LLM_MODEL_REVIEW_LABEL: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
@@ -217,6 +220,10 @@ services:
       UPSTREAM_MODEL_REVIEWER: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
       UPSTREAM_API_KEY: ${LLM_API_KEY:-}
       UPSTREAM_API_BASE: ${LLM_API_BASE:-}
+      # Agent QA : modèle d'embeddings, souvent chez un autre fournisseur que le modèle de rédaction.
+      UPSTREAM_MODEL_EMBEDDER: ${EMBEDDING_MODEL:-openai/text-embedding-3-small}
+      UPSTREAM_EMBEDDER_API_KEY: ${EMBEDDING_API_KEY:-${LLM_API_KEY:-}}
+      UPSTREAM_EMBEDDER_API_BASE: ${EMBEDDING_API_BASE:-}
       LANGFUSE_HOST: http://langfuse-web:3000
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-spec-agent-dev}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-spec-agent-dev}
@@ -312,6 +319,13 @@ services:
       # true dès que l'application est servie en HTTPS.
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+      # Agent QA : taille des documents, et envoi des campagnes dans Jira par Xray Cloud.
+      MAX_DOCUMENT_MB: ${MAX_DOCUMENT_MB:-25}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-}
+      XRAY_BASE_URL: ${XRAY_BASE_URL:-https://xray.cloud.getxray.app}
+      XRAY_CLIENT_ID: ${XRAY_CLIENT_ID:-}
+      XRAY_CLIENT_SECRET: ${XRAY_CLIENT_SECRET:-}
       # Fil d'activité en direct publié par le worker.
       EVENTS_REDIS_URL: ${EVENTS_REDIS_URL:-redis://:spec-agent-redis@redis:6379/1}
       # Facultatif : tracing OpenTelemetry de l'API vers un collecteur OTLP/HTTP.

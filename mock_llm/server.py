@@ -7,11 +7,13 @@ valeur : seul le câblage (outils, citations, Mermaid, assemblage) est exercé.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import time
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Débit du texte simulé : quelques mots toutes les quelques dizaines de millisecondes.
@@ -228,6 +230,11 @@ def decide(messages: list[dict]) -> dict:
     return {"text": "\n".join(lines)}
 
 
+# Faux Xray : tests créés par titre de scénario (un second import met à jour, il ne duplique pas).
+XRAY_TESTS: dict[str, int] = {}
+XRAY_ISSUES = [0]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -239,7 +246,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length)
+        if "/xray/api/v2/" in self.path:
+            self._xray(raw)
+            return
+        body = json.loads(raw or b"{}")
         if self.path.rstrip("/").endswith("/embeddings"):
             texts = body.get("input") or []
             texts = [texts] if isinstance(texts, str) else texts
@@ -310,7 +321,52 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
-    def _json(self, status: int, obj: dict) -> None:
+    def _xray(self, raw: bytes) -> None:
+        """Faux Xray Cloud (profil `mock`) : authentification, import de scénarios, plan et exécution."""
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path.endswith("/authenticate"):
+            ok = json.loads(raw or b"{}").get("client_id") == "mock"
+            self._json(200 if ok else 401, "jeton-simule" if ok else {"error": "Authentication failed."})
+            return
+        if self.headers.get("Authorization") != "Bearer jeton-simule":
+            self._json(401, {"error": "Invalid JWT"})
+            return
+        if path.endswith("/import/feature"):
+            project = re.search(r"projectKey=([A-Za-z0-9_]+)", self.path)
+            start = raw.find(b"PK\x03\x04")
+            end = raw.rfind(b"\r\n--")
+            names: list[str] = []
+            with zipfile.ZipFile(io.BytesIO(raw[start:end])) as archive:
+                for name in archive.namelist():
+                    names += re.findall(r"^\s*Scenario(?: Outline)?: (.+)$", archive.read(name).decode(), re.MULTILINE)
+            tests = []
+            for name in names:
+                number = XRAY_TESTS.setdefault(name, len(XRAY_TESTS) + 1)
+                key = f"{project.group(1) if project else 'QA'}-{number}"
+                tests.append({"id": str(10000 + number), "key": key, "self": f"https://jira.example.test/rest/api/2/issue/{10000 + number}"})
+            self._json(200, {"errors": [], "updatedOrCreatedTests": tests, "updatedOrCreatedPreconditions": []})
+            return
+        if path.endswith("/graphql"):
+            body = json.loads(raw or b"{}")
+            query, variables = body.get("query", ""), body.get("variables") or {}
+            XRAY_ISSUES[0] += 1
+            issue = {"issueId": str(20000 + XRAY_ISSUES[0]), "jira": {"key": f"QA-{900 + XRAY_ISSUES[0]}"}}
+            if "createTestPlan" in query:
+                data = {"createTestPlan": {"testPlan": issue, "warnings": []}}
+            elif "createTestExecution" in query:
+                data = {"createTestExecution": {"testExecution": issue, "warnings": []}}
+            elif "addTestsToTestPlan" in query:
+                data = {"addTestsToTestPlan": {"addedTests": variables.get("testIssueIds") or [], "warning": None}}
+            elif "addTestExecutionsToTestPlan" in query:
+                data = {"addTestExecutionsToTestPlan": {"addedTestExecutions": variables.get("testExecIssueIds") or [], "warning": None}}
+            else:
+                self._json(200, {"errors": [{"message": "mutation inconnue du faux Xray"}]})
+                return
+            self._json(200, {"data": data})
+            return
+        self._json(404, {"error": f"chemin inconnu : {self.path}"})
+
+    def _json(self, status: int, obj: dict | str) -> None:
         data = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")

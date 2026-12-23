@@ -1,10 +1,11 @@
-import { ClipboardCheck, ListTree } from "lucide-react";
+import { ListTree } from "lucide-react";
 
+import { qaApp } from "./qa";
 import { specificationsApp } from "./specifications";
 import { appBase, type PortalApp, type UpcomingApp } from "./types";
 
 /** Les applications du portail, dans l'ordre du catalogue. */
-export const APPS: PortalApp[] = [specificationsApp];
+export const APPS: PortalApp[] = [specificationsApp, qaApp];
 
 /** Les applications ouvertes à un compte, dans l'ordre du catalogue. */
 export function appsFor(user: { apps: string[] }): PortalApp[] {
@@ -16,14 +17,6 @@ export function appsFor(user: { apps: string[] }): PortalApp[] {
  * cette liste et son `PortalApp` rejoint `APPS`.
  */
 export const UPCOMING_APPS: UpcomingApp[] = [
-  {
-    id: "qa",
-    name: "Agent QA",
-    description:
-      "Chargez une spécification : l'agent écrit les scénarios de test en Gherkin et pousse la campagne de tests dans Jira (Xray).",
-    category: "Qualité",
-    icon: ClipboardCheck,
-  },
   {
     id: "po",
     name: "Agent PO",

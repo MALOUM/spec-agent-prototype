@@ -51,7 +51,7 @@ LLM_MODEL=openai/mock LLM_API_KEY=mock LLM_API_BASE=http://mock-llm:8080/v1 \
   docker compose --profile mock up -d --build
 docker compose --profile mock run --rm cli generate --repo pallets/itsdangerous
 
-# Parcours complet par l'API : connexion, dépôt d'un zip, run, régénération, prompts, traces
+# Parcours complet par l'API : connexion, dépôt d'un zip, run, régénération, prompts, traces, agent QA
 pip install httpx && python scripts/smoke.py http://localhost:8080 admin@example.com '<ADMIN_PASSWORD>'
 ```
 
@@ -73,7 +73,7 @@ L'application est un **portail** : après la connexion, la page d'accueil est un
 | Nouvelle spécification | Dépôt GitHub ou archive zip, template, langue |
 | Run | Suivi des six étapes, **activité en direct** (le texte de chaque section pendant qu'il s'écrit, les fichiers lus et les recherches de l'agent), lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, **chat avec l'agent orchestrateur** pour affiner la spec, historique avec comparaison, rapport, lien vers les traces |
 | Templates | Création et modification, avec aperçu du découpage en sections pendant la saisie |
-| Prompts | Les sept prompts des agents, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
+| Prompts | Les prompts des agents (générateur et Agent QA), versionnés dans Langfuse ; un administrateur publie une nouvelle version |
 | Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
 | Comptes, Mon compte | Création des comptes par un administrateur, rôles, applications ouvertes à chacun, mots de passe |
 
@@ -87,6 +87,23 @@ L'application est un **portail** : après la connexion, la page d'accueil est un
 `UPCOMING_APPS`, dans le registre du frontend, liste les applications annoncées : une carte « Bientôt », sans écran.
 
 **Accès par application.** Un administrateur accède à tout. Un membre n'ouvre que les applications cochées pour lui dans l'écran Comptes ; les autres apparaissent verrouillées dans le catalogue et leurs routes d'API répondent 403. La migration `0002` laisse aux comptes existants l'accès au générateur de spécifications.
+
+### Agent QA : d'une spécification à la campagne de tests dans Jira (Xray)
+
+Deuxième application du portail (`/apps/qa`, identifiant `qa`). Une campagne part d'un document chargé (Markdown, texte, Word `.docx` ou PDF) et se déroule en deux étapes.
+
+1. **Extraire les exigences.** L'agent lit la spécification section par section et relève toutes les exigences (`EX-001`, `EX-002`…) : énoncé, type, priorité, critères d'acceptation, section d'origine et citation exacte, que l'API recherche dans le document. Une exigence trop vague est gardée et marquée « non testable en l'état ».
+2. **Générer les cas de test.** L'utilisateur coche une ou deux exigences (cinq au plus par lot) et lance la génération. Pour chaque exigence, l'agent cherche les passages utiles dans tous les documents, dresse la liste des points à couvrir (nominal, alternatif, valeurs limites, erreurs, sécurité, données…), écrit les scénarios Gherkin, puis un contrôle vérifie que chaque point est couvert et que chaque scénario est du Gherkin valide (analyseur officiel `gherkin-official`). Ce qui manque est redemandé une fois à l'agent. Ce que la spécification ne tranche pas est listé en hypothèses, et les scénarios qui en dépendent sont étiquetés `@hypothese`.
+
+**Documents de contexte.** À la création ou plus tard (« Affiner avec des documents »), on charge d'autres documents que la spécification : règles métier, glossaire, normes. L'agent relit chaque exigence avec les passages qui la concernent et la précise quand un document le permet. La version d'origine et les passages utilisés restent consultables. Ces documents servent aussi à l'écriture des cas de test.
+
+**Recherche dans les documents (RAG).** `src/spec_agent/qa_rag.py` : découpage qui suit la structure (chaque passage garde le chemin de ses titres), recherche hybride (BM25 et embeddings, fusionnés par rangs réciproques), reformulation de l'exigence en plusieurs requêtes, reclassement des candidats par le modèle, puis ajout des passages voisins. Les embeddings passent par l'alias `spec-embedder` de la passerelle et demandent `EMBEDDING_MODEL` ; sans lui la recherche reste lexicale et l'écran l'indique.
+
+**Relire et envoyer.** Chaque scénario se modifie, s'exclut ou se supprime, et on peut en ajouter à la main ; le Gherkin est revalidé à l'enregistrement. « Fichiers .feature » télécharge un zip (un fichier par exigence). « Envoyer dans Jira » importe les scénarios dans Xray Cloud (tests de type Cucumber, labels tirés des étiquettes), crée le plan de test de la campagne et, sur option, une exécution de test. Il faut une clé d'API Xray (`XRAY_CLIENT_ID`, `XRAY_CLIENT_SECRET`, créée dans Jira : Applications > Xray > Clés d'API) et `JIRA_BASE_URL` pour les liens.
+
+Les mots-clés Gherkin restent en anglais (`Given`, `When`, `Then`), le texte des étapes est dans la langue de la campagne. Côté worker : workflows Hatchet `qa-extract`, `qa-refine`, `qa-generate` (`src/spec_agent/qa.py`), six prompts `qa-*` gérés dans Langfuse. Côté API : `/api/v1/qa` (`backend/src/spec_api/presentation/routers/qa.py`), adaptateur `infrastructure/xray.py`.
+
+L'envoi vers Xray n'a été vérifié que contre un faux Xray (profil `mock`) : le premier envoi réel est à faire sur un projet Jira de test.
 
 ### Suivi en direct
 
@@ -337,6 +354,11 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `COOKIE_SECURE` | Cookie de session réservé à HTTPS | `false` |
 | `FRONTEND_PORT` | Port publié de l'application | `8080` |
 | `MAX_UPLOAD_MB` | Taille maximale d'une archive déposée | `200` |
+| `EMBEDDING_MODEL` | Agent QA : modèle d'embeddings derrière l'alias `spec-embedder` (par exemple `openai/text-embedding-3-small`). Vide : recherche lexicale seule | (vide) |
+| `EMBEDDING_API_KEY`, `EMBEDDING_API_BASE` | Clé et URL du fournisseur d'embeddings s'il diffère de celui du modèle | `LLM_API_KEY`, (vide) |
+| `XRAY_CLIENT_ID`, `XRAY_CLIENT_SECRET` | Agent QA : clé d'API Xray Cloud pour l'envoi des campagnes | (vide) |
+| `JIRA_BASE_URL`, `JIRA_PROJECT_KEY` | Adresse du site Jira Cloud (liens vers les tickets) et projet proposé par défaut | (vide) |
+| `MAX_DOCUMENT_MB` | Agent QA : taille maximale d'un document chargé | `25` |
 | `LITELLM_MASTER_KEY` | Clé de la passerelle LiteLLM | `sk-spec-agent-dev` |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Clés du projet Langfuse créé au démarrage | valeurs de développement |
 | `PROMPT_CACHE_STRATEGY` | Stratégie de cache de prompt à forcer. Mettre `anthropic` pour un modèle Claude : derrière la passerelle, le worker ne voit qu'un alias et ne pose aucun point de cache sans ce réglage | (vide) |
@@ -397,6 +419,7 @@ cd frontend && npm ci && npm run lint && npm test && npm run build      # fronte
 - La carte relie les fichiers par les noms employés, sans résoudre les imports : deux fonctions de même nom dans deux fichiers se confondent en partie. Les langages sans grammaire déclarée dans `index.py` n'ont pas de symboles, seulement un rôle.
 - La relecture ne recontrôle pas ses propres corrections, et son contrôle des citations est fait par un petit modèle : c'est un filtre, pas une preuve.
 - L'image embarque environ 180 Mo de grammaires tree-sitter et 60 Mo pour l'analyseur Mermaid.
+- Agent QA : les PDF sont lus comme du texte (pas d'OCR, tableaux et images perdus) ; l'affinage ne crée pas de nouvelle exigence, il précise celles qui existent ; régénérer une exigence remplace ses cas de test, modifications comprises.
 - Hatchet Lite, RustFS et les secrets par défaut conviennent au développement, pas à la production.
 - Le cache de prompt dure environ 5 minutes : une régénération tardive réécrit le cache.
 

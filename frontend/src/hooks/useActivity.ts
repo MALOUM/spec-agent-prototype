@@ -15,15 +15,16 @@ const MAX_CONSECUTIVE_ERRORS = 6;
  * navigateur se reconnecte seul en reprenant après le dernier événement reçu. Sinon l'historique
  * conservé est chargé une fois. Les événements sont appliqués par lots, une fois par image.
  * Le composant appelant doit être remonté quand le run change (`key={runId}`).
+ * `base` : adresse de la collection suivie, pour les autres applications du portail.
  */
-export function useActivity(runId: string, follow: boolean): ActivityState {
+export function useActivity(runId: string, follow: boolean, base = "/api/v1/runs"): ActivityState {
   const [state, dispatch] = useReducer(reducer, EMPTY_ACTIVITY);
   const cursor = useRef("0");
 
   useEffect(() => {
     if (!runId || typeof EventSource === "undefined") return;
 
-    const url = `/api/v1/runs/${encodeURIComponent(runId)}/activity?follow=${follow}&after=${cursor.current}`;
+    const url = `${base}/${encodeURIComponent(runId)}/activity?follow=${follow}&after=${cursor.current}`;
     const source = new EventSource(url);
     let pending: ActivityEvent[] = [];
     let frame = 0;
@@ -58,7 +59,7 @@ export function useActivity(runId: string, follow: boolean): ActivityState {
       if (frame) cancelAnimationFrame(frame);
       flush();
     };
-  }, [runId, follow]);
+  }, [runId, follow, base]);
 
   return state;
 }

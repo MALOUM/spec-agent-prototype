@@ -13,6 +13,7 @@ describe("registre des applications", () => {
   it("retrouve l'application d'une adresse", () => {
     expect(appForPath("/apps/specifications")?.id).toBe("specifications");
     expect(appForPath("/apps/specifications/runs/42")?.id).toBe("specifications");
+    expect(appForPath("/apps/qa/campagnes/42")?.id).toBe("qa");
   });
 
   it("ne confond pas une adresse voisine ni le portail lui-même", () => {
