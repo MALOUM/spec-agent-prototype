@@ -19,6 +19,11 @@ def stream_key(run_id: str) -> str:
     return f"spec-agent:run:{run_id}:events"
 
 
+def failure_key(run_id: str, scope: str = "") -> str:
+    # Même clé que le worker (`spec_agent/live.py`).
+    return f"spec-agent:run:{run_id}:error:{scope}" if scope else f"spec-agent:run:{run_id}:error"
+
+
 class RedisActivityFeed:
     def __init__(self, url: str, client: Any = None) -> None:
         self._enabled = bool(url) or client is not None
@@ -61,6 +66,30 @@ class RedisActivityFeed:
             await self._redis.delete(stream_key(run_id))
         except Exception as exc:
             log.warning("fil d'activité non supprimé", error=type(exc).__name__)
+
+    async def failure(self, run_id: str, scope: str = "") -> dict[str, Any] | None:
+        if not self._enabled:
+            return None
+        try:
+            raw = await self._redis.get(failure_key(run_id, scope))
+            data = json.loads(raw) if raw else None
+        except Exception as exc:
+            log.warning("cause de l'échec illisible dans Redis", error=type(exc).__name__)
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def forget_failure(self, run_id: str) -> None:
+        if not self._enabled:
+            return
+        try:
+            await self._redis.delete(failure_key(run_id))
+        except Exception as exc:
+            log.warning("cause de l'échec non effacée", error=type(exc).__name__)
+
+    async def ping(self) -> None:
+        if not self._enabled:
+            raise RuntimeError("non configuré")
+        await self._redis.ping()
 
     async def close(self) -> None:
         if self._redis is not None:

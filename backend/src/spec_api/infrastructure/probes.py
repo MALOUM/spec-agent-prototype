@@ -9,8 +9,8 @@ import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from spec_api.application.ports import ServiceHealth
-from spec_api.domain.errors import DomainError
+from spec_api.application.ports import ActivityFeed, ServiceHealth, WorkflowEngine
+from spec_api.domain.errors import DomainError, UpstreamError
 
 from .langfuse import LangfuseClient
 from .s3 import S3ArtifactStore
@@ -65,6 +65,26 @@ def http_probe(
         return "en service"
 
     return Probe(name, label, public_url, check)
+
+
+def redis_probe(feed: ActivityFeed) -> Probe:
+    async def check() -> str:
+        await feed.ping()
+        return "en service"
+
+    return Probe("redis", "Redis (suivi en direct)", "", check)
+
+
+def worker_probe(engine: WorkflowEngine) -> Probe:
+    """Sans worker connecté, les runs restent en file sans avancer."""
+
+    async def check() -> str:
+        count = await engine.active_workers()
+        if count == 0:
+            raise UpstreamError("Aucun worker connecté : les runs restent en attente.")
+        return "1 worker connecté" if count == 1 else f"{count} workers connectés"
+
+    return Probe("worker", "Worker (agent de rédaction)", "", check)
 
 
 def langfuse_probe(client: LangfuseClient, public_url: str) -> Probe:

@@ -1,3 +1,4 @@
+import type { PassageNote } from "./passage";
 // Client de l'API. Le cookie de session est HttpOnly : le navigateur l'envoie tout seul, ce code
 // n'y a jamais accès. Le jeton CSRF, lui, ne vit qu'en mémoire (jamais dans le stockage local).
 
@@ -187,6 +188,7 @@ export const api = {
   createRun: (body: { repo: string; ref: string; zip_key: string; template_id: string; language: string }) =>
     json<Run>("/runs", { method: "POST", body }),
   cancelRun: (id: string) => json<Run>(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  retryRun: (id: string) => json<Run>(`/runs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   deleteRun: (id: string) => empty(`/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
   sections: (id: string) => json<Section[]>(`/runs/${encodeURIComponent(id)}/sections`),
   sectionHistory: (id: string, sectionId: string) =>
@@ -197,8 +199,14 @@ export const api = {
       body: { feedback },
     }),
   chat: (id: string) => json<Chat>(`/runs/${encodeURIComponent(id)}/chat`),
-  chatSend: (id: string, message: string) =>
-    json<Chat>(`/runs/${encodeURIComponent(id)}/chat`, { method: "POST", body: { message } }),
+  chatSend: (id: string, message: string, notes: PassageNote[] = []) =>
+    json<Chat>(`/runs/${encodeURIComponent(id)}/chat`, {
+      method: "POST",
+      body: {
+        message,
+        comments: notes.map(({ section_id, quote, comment, prefix, suffix }) => ({ section_id, quote, comment, prefix, suffix })),
+      },
+    }),
   source: (id: string, path: string, start: number, end: number) =>
     json<SourceExcerpt>(`/runs/${encodeURIComponent(id)}/source`, { params: { path, start, end } }),
   traces: (id: string) => json<TraceSummary>(`/runs/${encodeURIComponent(id)}/traces`),
@@ -210,6 +218,8 @@ export const api = {
   prompt: (name: string, version?: number) => json<Prompt>(`/prompts/${encodeURIComponent(name)}`, { params: { version } }),
   publishPrompt: (name: string, text: string, commit_message: string) =>
     json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions`, { method: "POST", body: { text, commit_message } }),
+  restorePrompt: (name: string, version: number) =>
+    json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions/${version}/restore`, { method: "POST" }),
 
   // -- système
   systemStatus: () => json<SystemStatus>("/system/status"),

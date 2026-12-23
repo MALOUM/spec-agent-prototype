@@ -36,7 +36,7 @@ def test_claims_and_excerpt(explorer):
 def test_verify_citations_skips_invalid_and_survives_bad_answers(explorer, monkeypatch):
     seen = []
 
-    def fake_complete(settings, model, system, user, max_tokens, generation=""):
+    def fake_complete(settings, model, system, user, max_tokens, generation="", reasoning=""):
         seen.append(user)
         items = [
             {"id": 0, "verdict": "oui", "raison": "", "lignes": "L3"},
@@ -51,7 +51,7 @@ def test_verify_citations_skips_invalid_and_survives_bad_answers(explorer, monke
     # Une plage n'est retenue que pour une citation mise en cause.
     assert [v["better"] for v in verdicts] == [None, (12, 13)]
 
-    monkeypatch.setattr(review, "_complete", lambda *a: ("désolé", {"inputTokens": 1, "outputTokens": 1}))
+    monkeypatch.setattr(review, "_complete", lambda *a, **k: ("désolé", {"inputTokens": 1, "outputTokens": 1}))
     verdicts, _ = review.verify_citations(load_settings(), explorer, SECTION)
     assert {v["verdict"] for v in verdicts} == {"inconnu"}
 
@@ -63,7 +63,7 @@ def test_contradictions_keep_known_sections(monkeypatch):
             {"sections": ["zzz"], "probleme": "Section inconnue."},
         ]
     }
-    monkeypatch.setattr(review, "_complete", lambda *a: (json.dumps(answer), {"inputTokens": 1, "outputTokens": 1}))
+    monkeypatch.setattr(review, "_complete", lambda *a, **k: (json.dumps(answer), {"inputTokens": 1, "outputTokens": 1}))
     problems, _ = review.find_contradictions(load_settings(), [{"id": "a", "title": "A", "markdown": "x"}])
     assert problems == [{"sections": ["a"], "problem": "Trois modules annoncés, deux listés.", "quotes": ["trois modules"]}]
 
@@ -128,3 +128,18 @@ def test_line_ranges_are_fixed_only_when_safe(explorer):
     # présente deux fois n'est pas touchée.
     assert fixed == "A fait X [src/a.py:L8-L9].\nB fait Y [src/a.py:L10].\nRépété [src/a.py:L3].\nRépété [src/a.py:L3].\n"
     assert count == 1 and verdicts[0]["fixed"] is True
+
+
+def test_citations_sans_verdict_sont_redemandees_une_fois(explorer, monkeypatch):
+    calls = []
+
+    def fake_complete(settings, model, system, user, max_tokens, generation="", reasoning=""):
+        calls.append(user)
+        # Premier appel : le second item est oublié. Second appel : il ne reste que lui (id 0).
+        return json.dumps({"items": [{"id": 0, "verdict": "oui"}]}), {"inputTokens": 5, "outputTokens": 1}
+
+    monkeypatch.setattr(review, "_complete", fake_complete)
+    verdicts, usage = review.verify_citations(load_settings(), explorer, SECTION)
+    assert [v["verdict"] for v in verdicts] == ["oui", "oui"]
+    assert len(calls) == 2 and "### Item 1" not in calls[1]
+    assert usage == {"inputTokens": 10, "outputTokens": 2}

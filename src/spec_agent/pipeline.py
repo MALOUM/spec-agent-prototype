@@ -117,6 +117,7 @@ def agent_context(settings: Settings, storage: Storage, run_id: str, plan_data: 
             {
                 "overview": storage.get_text(f"{ipfx}/overview.md"),
                 "catalog": index_mod.render_catalog(index_entries),
+                "config": explorer.project_files(),
             }
         )
     return explorer, {

@@ -21,11 +21,11 @@ model_list:
       api_base: os.environ/UPSTREAM_API_BASE
 
 litellm_settings:
-  # Chaque appel, réussi ou non, est envoyé à Langfuse (LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY,
-  # LANGFUSE_SECRET_KEY) par OpenTelemetry : Langfuse 4 n'accepte plus l'ancienne ingestion par
-  # lots du callback « langfuse ». Le worker joint à chaque requête la session (le run), la trace
-  # et l'observation parente (`existing_trace_id`, `parent_observation_id`) et des étiquettes.
-  callbacks: ["langfuse_otel"]
+  # Les appels sont tracés dans Langfuse par le worker (src/spec_agent/llmtrace.py), qui connaît le
+  # vrai modèle, le prompt et son parent dans la trace. Le proxy ne les y envoie donc pas : avec
+  # `callbacks: ["langfuse_otel"]` chaque appel y figurerait deux fois, sous l'alias et sans détail.
+  # Le proxy accepte `reasoning_effort` pour tous les modèles et l'ignore là où il n'existe pas.
+  drop_params: true
   # Sans cela, chaque trace reçoit aussi une étiquette « User-Agent: … » sans intérêt ici.
   disable_add_user_agent_to_request_tags: true
   # Un échec est rejoué par Hatchet au niveau de la tâche : pas de double reprise ici.

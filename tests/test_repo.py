@@ -94,3 +94,16 @@ def test_repair_abbreviated_citation_paths(explorer):
     assert fixed == "Voir [src/app.py:L3-L4], [src/app.py:L1], [util.py:L1] et [absent.py:L1]."
     assert count == 1
     assert len(check_section(fixed, explorer)["invalid_citations"]) == 2
+
+
+def test_project_files_are_given_with_line_numbers(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "tests.yml").write_text("on: push\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("print('x')\n", encoding="utf-8")
+    text = RepoExplorer(tmp_path).project_files()
+    assert "# pyproject.toml — lignes 1-2 sur 2" in text and '    2| name = "demo"' in text
+    assert "# .github/workflows/tests.yml" in text and "app.py" not in text
+    assert text.index("pyproject.toml") < text.index("tests.yml")  # ordre stable : le préfixe reste en cache
+    assert RepoExplorer(tmp_path).project_files(max_chars=40) == ""

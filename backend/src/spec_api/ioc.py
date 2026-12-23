@@ -57,7 +57,9 @@ from spec_api.infrastructure.probes import (
     database_probe,
     http_probe,
     langfuse_probe,
+    redis_probe,
     s3_probe,
+    worker_probe,
 )
 from spec_api.infrastructure.s3 import S3ArtifactStore, ZipRepoArchive
 from spec_api.infrastructure.security import (
@@ -181,6 +183,8 @@ class GatewayProvider(Provider):
         langfuse: LangfuseClient,
         http: httpx.AsyncClient,
         settings: Settings,
+        engine: WorkflowEngine,
+        activity: ActivityFeed,
     ) -> Sequence[HealthProbe]:
         return [
             database_probe(db),
@@ -201,6 +205,8 @@ class GatewayProvider(Provider):
                 "/health/liveliness",
                 settings.litellm_public_url,
             ),
+            worker_probe(engine),
+            *([redis_probe(activity)] if activity.enabled else []),
             langfuse_probe(langfuse, settings.langfuse_public_url),
         ]
 

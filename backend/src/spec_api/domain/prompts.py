@@ -48,6 +48,11 @@ def variables_in(text: str) -> list[str]:
 
 
 def validate_prompt_text(text: str, allowed_variables: list[str]) -> None:
+    """Refuse un texte vide, trop long, avec une variable inconnue ou sans une variable attendue.
+
+    Le worker remplit chaque variable déclarée : une version qui en perd une part en production
+    sans l'information correspondante (la langue de rédaction, par exemple).
+    """
     if not text.strip():
         raise InvalidInputError("Le prompt est vide.")
     if len(text) > MAX_PROMPT_CHARS:
@@ -57,4 +62,12 @@ def validate_prompt_text(text: str, allowed_variables: list[str]) -> None:
         allowed = ", ".join(allowed_variables) or "aucune"
         raise InvalidInputError(
             f"Variables inconnues : {', '.join(unknown)}. Variables disponibles pour ce prompt : {allowed}."
+        )
+    present = variables_in(text)
+    missing = [v for v in allowed_variables if v not in present]
+    if missing:
+        names = ", ".join("{{" + v + "}}" for v in missing)
+        raise InvalidInputError(
+            f"Variable attendue absente du texte : {names}. Sans elle, le worker ne peut plus "
+            "transmettre cette information au modèle."
         )

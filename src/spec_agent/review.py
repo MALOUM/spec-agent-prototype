@@ -100,14 +100,20 @@ def suggested_range(value, claim: dict, total: int) -> tuple[int, int] | None:
     return first, last
 
 
-def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], dict]:
+def _verify_batch(settings: Settings, batch: list[dict], retry: bool = True) -> tuple[list[dict], dict]:
     parts = [
         f"### Item {i}\nPhrase : {c['line']}\nCitation : [{c['label']}]\nExtrait :\n```\n{c['excerpt']}\n```"
         for i, c in enumerate(batch)
     ]
     system = prompts.render(prompts.REVIEW_VERIFY)
     text, usage = _complete(
-        settings, settings.llm_model_review, system, "\n\n".join(parts), 4000, "contrôle des citations"
+        settings,
+        settings.llm_model_review,
+        system,
+        "\n\n".join(parts),
+        6000,
+        "contrôle des citations",
+        reasoning=settings.review_reasoning_citations,
     )
     verdicts: dict[int, dict] = {}
     try:
@@ -135,6 +141,15 @@ def _verify_batch(settings: Settings, batch: list[dict]) -> tuple[list[dict], di
                 "better": better,
             }
         )
+    # Réponse coupée ou item oublié : on redemande une fois les seules citations sans verdict,
+    # plutôt que de les laisser « inconnu ».
+    missing = [i for i, result in enumerate(results) if result["verdict"] == "inconnu"]
+    if missing and retry:
+        again, more = _verify_batch(settings, [batch[i] for i in missing], retry=False)
+        for position, result in zip(missing, again, strict=True):
+            results[position] = result
+        usage = dict(usage)
+        add_usage(usage, more)
     return results, usage
 
 
@@ -193,7 +208,15 @@ def find_contradictions(settings: Settings, sections: list[dict]) -> tuple[list[
         f'<section id="{s["id"]}" titre="{s["title"]}">\n{s["markdown"]}\n</section>' for s in sections
     )
     system = prompts.render(prompts.REVIEW_COHERENCE)
-    text, usage = _complete(settings, settings.llm_model, system, body, 8000, "cohérence entre sections")
+    text, usage = _complete(
+        settings,
+        settings.llm_model,
+        system,
+        body,
+        8000,
+        "cohérence entre sections",
+        reasoning=settings.review_reasoning_coherence,
+    )
     known = {s["id"] for s in sections}
     problems = []
     try:
@@ -227,6 +250,16 @@ def mermaid_script() -> Path | None:
 def mermaid_errors(markdown: str) -> list[str] | None:
     """Erreurs de syntaxe des diagrammes, par le vrai analyseur Mermaid. None s'il est absent."""
     blocks = MERMAID_RE.findall(markdown)
+    errors = _mermaid_errors(blocks)
+    tracing.annotate(
+        input={"diagrammes": len(blocks)},
+        output={"analyseur": "absent"} if errors is None else {"valides": len(blocks) - len(errors), "erreurs": errors},
+        level="WARNING" if errors else "DEFAULT",
+    )
+    return errors
+
+
+def _mermaid_errors(blocks: list[str]) -> list[str] | None:
     script = mermaid_script()
     if script is None:
         return None

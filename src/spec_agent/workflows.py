@@ -13,16 +13,20 @@ from datetime import timedelta
 from hatchet_sdk import Context, Hatchet, NonRetryableError
 from pydantic import BaseModel
 
-from . import chat, pipeline, tracing
+from . import chat, failures, pipeline, tracing
 from .config import load_settings
 from .repo import RepoError
-from .storage import Storage
+from .storage import Storage, run_prefix
 
 hatchet = Hatchet()
 
 # Les tâches enfants sont mises en file toutes ensemble et attendent un slot libre : le délai
 # d'attente par défaut de Hatchet (5 minutes) fait échouer le run sur un gros dépôt.
 QUEUE_TIMEOUT = timedelta(hours=2)
+
+# Une étape qui échoue est rejouée après 4 s, 16 s puis 60 s : une coupure brève du stockage ou
+# du modèle (redémarrage, réseau) ne fait plus échouer tout le run.
+RETRY = {"retries": 3, "backoff_factor": 4.0, "backoff_max": 60}
 
 
 class GenerateSpecInput(BaseModel):
@@ -32,12 +36,17 @@ class GenerateSpecInput(BaseModel):
     ref: str = ""
     source_zip_key: str = ""
     language: str = ""
+    # Compte qui a lancé le run : devient l'utilisateur des traces Langfuse.
+    user: str = ""
+    # Relance d'un run échoué ou annulé : les sections déjà rédigées sont gardées.
+    resume: bool = False
 
 
 class SectionInput(BaseModel):
     run_id: str
     section_id: str
     feedback: str = ""
+    user: str = ""
 
 
 def _section_summary(meta: dict) -> dict:
@@ -59,13 +68,15 @@ def _deps():
     input_validator=SectionInput,
     schedule_timeout=QUEUE_TIMEOUT,
     execution_timeout=timedelta(minutes=30),
-    retries=2,
-    backoff_factor=2.0,
+    **RETRY,
 )
 def write_section(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
     ctx.log(f"Rédaction de la section {input.section_id} (tentative {ctx.attempt_number})")
-    with tracing.task(input.run_id, "rédaction", section_id=input.section_id):
+    with (
+        failures.reported(input.run_id, "write_sections", section_id=input.section_id),
+        tracing.task(input.run_id, "rédaction", user=input.user, section_id=input.section_id),
+    ):
         meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
         tracing.annotate(output=_section_summary(meta))
     ctx.log(f"Section {input.section_id} : {meta['checks']['citations']} citations, {meta['tool_calls']} appels d'outils")
@@ -75,14 +86,28 @@ def write_section(input: SectionInput, ctx: Context) -> dict:
 generate_spec = hatchet.workflow(name="generate-spec", input_validator=GenerateSpecInput)
 
 
-@generate_spec.task(execution_timeout=timedelta(minutes=15), retries=2)
+def _resumed_source(storage: Storage, input: GenerateSpecInput) -> dict | None:
+    """À la relance, le dépôt déjà archivé est repris tel quel : les sections gardées en dépendent."""
+    key = f"{run_prefix(input.run_id)}/source.json"
+    if not input.resume or not storage.exists(key):
+        return None
+    meta = storage.get_json(key)
+    return meta if isinstance(meta, dict) and storage.exists(str(meta.get("zip_key") or "")) else None
+
+
+@generate_spec.task(execution_timeout=timedelta(minutes=15), **RETRY)
 def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    storage.ensure_bucket()
     source = {"repo": input.repo, "ref": input.ref, "zip": bool(input.source_zip_key)}
     try:
-        with tracing.task(input.run_id, "ingest", input=source, metadata={"repo": input.repo}):
-            meta = pipeline.ingest(settings, storage, input.run_id, input.repo, input.ref, input.source_zip_key)
+        with (
+            failures.reported(input.run_id, "ingest"),
+            tracing.task(input.run_id, "ingest", user=input.user, input=source, metadata={"repo": input.repo}),
+        ):
+            storage.ensure_bucket()
+            meta = _resumed_source(storage, input) or pipeline.ingest(
+                settings, storage, input.run_id, input.repo, input.ref, input.source_zip_key
+            )
             tracing.annotate(output={"zip_key": meta["zip_key"], "commit_sha": meta.get("commit_sha", "")})
     except (RepoError, FileNotFoundError) as exc:
         # Repo introuvable ou inaccessible : rejouer ne changera rien.
@@ -91,10 +116,13 @@ def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
     return meta
 
 
-@generate_spec.task(parents=[ingest], execution_timeout=timedelta(minutes=10), retries=1)
+@generate_spec.task(parents=[ingest], execution_timeout=timedelta(minutes=10), **RETRY)
 def plan(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "plan", input={"template": input.template_key, "language": input.language}):
+    with (
+        failures.reported(input.run_id, "plan"),
+        tracing.task(input.run_id, "plan", user=input.user, input={"template": input.template_key, "language": input.language}),
+    ):
         data = pipeline.plan(settings, storage, input.run_id, input.template_key, input.language)
         result = {
             "section_ids": [s["id"] for s in data["sections"]],
@@ -108,11 +136,11 @@ def plan(input: GenerateSpecInput, ctx: Context) -> dict:
     return result
 
 
-@generate_spec.task(parents=[plan], execution_timeout=timedelta(minutes=30), retries=1)
+@generate_spec.task(parents=[plan], execution_timeout=timedelta(minutes=30), **RETRY)
 def index(input: GenerateSpecInput, ctx: Context) -> dict:
     """Construit la carte du dépôt (tree-sitter, puis un rôle par fichier) si elle n'existe pas déjà."""
     settings, storage = _deps()
-    with tracing.task(input.run_id, "index"):
+    with failures.reported(input.run_id, "index"), tracing.task(input.run_id, "index", user=input.user):
         result = pipeline.build_index(settings, storage, input.run_id)
         tracing.annotate(output={k: v for k, v in result.items() if isinstance(v, (bool, int, str))})
     if result["indexed"]:
@@ -127,10 +155,20 @@ def index(input: GenerateSpecInput, ctx: Context) -> dict:
 async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
     plan_output = ctx.task_output(plan)
     section_ids = plan_output["section_ids"]
+    kept = 0
+    if input.resume:
+        # Relance : seules les sections qui manquent sont rédigées.
+        _, storage = _deps()
+        prefix = f"{run_prefix(input.run_id)}/sections"
+        missing = [sid for sid in section_ids if not storage.exists(f"{prefix}/{sid}.json")]
+        kept = len(section_ids) - len(missing)
+        section_ids = missing
+        if kept:
+            ctx.log(f"Relance : {kept} section(s) déjà rédigée(s) gardée(s), {len(missing)} à écrire")
 
     def item(section_id: str):
         return write_section.create_bulk_run_item(
-            input=SectionInput(run_id=input.run_id, section_id=section_id),
+            input=SectionInput(run_id=input.run_id, section_id=section_id, user=input.user),
             additional_metadata={"run_id": input.run_id, "section_id": section_id},
         )
 
@@ -141,30 +179,38 @@ async def write_sections(input: GenerateSpecInput, ctx: Context) -> dict:
         await write_section.aio_run_many([item(section_ids[0])])
         section_ids = section_ids[1:]
         done = 1
-    results = await write_section.aio_run_many([item(section_id) for section_id in section_ids])
-    return {"sections": done + len(results)}
+    results = await write_section.aio_run_many([item(section_id) for section_id in section_ids]) if section_ids else []
+    return {"sections": kept + done + len(results), "kept": kept}
 
 
-@generate_spec.task(parents=[write_sections], execution_timeout=timedelta(hours=1), retries=1)
+@generate_spec.task(parents=[write_sections], execution_timeout=timedelta(hours=1), **RETRY)
 def review(input: GenerateSpecInput, ctx: Context) -> dict:
     """Relecture automatique : citations, cohérence entre sections, diagrammes, puis corrections."""
     settings, storage = _deps()
     if not settings.review_enabled:
         return {"reviewed": 0}
-    with tracing.task(input.run_id, "relecture"):
+    with failures.reported(input.run_id, "review"), tracing.task(input.run_id, "relecture", user=input.user):
         result = pipeline.review_run(settings, storage, input.run_id)
         tracing.annotate(output=result)
     ctx.log(f"Relecture : {result}")
     return result
 
 
-@generate_spec.task(parents=[review], execution_timeout=timedelta(minutes=5), retries=1)
+@generate_spec.task(parents=[review], execution_timeout=timedelta(minutes=5), **RETRY)
 def assemble(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "assemblage"):
+    with failures.reported(input.run_id, "assemble"), tracing.task(input.run_id, "assemblage", user=input.user):
         result = pipeline.assemble(settings, storage, input.run_id)
         tracing.annotate(output=result.get("totals", {}))
+    tracing.run_root(input.run_id, user=input.user, output=result.get("totals", {}))
     return result
+
+
+@generate_spec.on_failure_task(execution_timeout=timedelta(minutes=1))
+def close_failed_trace(input: GenerateSpecInput, ctx: Context) -> dict:
+    """Un run en échec garde une trace lisible : ses étapes restent rangées sous une racine."""
+    tracing.run_root(input.run_id, user=input.user, failed=True)
+    return {"traced": True}
 
 
 regenerate_section = hatchet.workflow(name="regenerate-section", input_validator=SectionInput)
@@ -179,41 +225,47 @@ def _regeneration(input: SectionInput, ctx: Context) -> dict:
     }
 
 
-@regenerate_section.task(execution_timeout=timedelta(minutes=30), retries=1)
+@regenerate_section.task(execution_timeout=timedelta(minutes=30), **RETRY)
 def rewrite(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "régénération", input={"feedback": input.feedback}, **_regeneration(input, ctx)):
+    with (
+        failures.reported(input.run_id, "rewrite", section_id=input.section_id, scope=ctx.workflow_run_id),
+        tracing.task(input.run_id, "régénération", user=input.user, input={"feedback": input.feedback}, **_regeneration(input, ctx)),
+    ):
         meta = pipeline.write_section(settings, storage, input.run_id, input.section_id, input.feedback)
         tracing.annotate(output=_section_summary(meta))
         return meta
 
 
-@regenerate_section.task(parents=[rewrite], execution_timeout=timedelta(minutes=5), retries=1)
+@regenerate_section.task(parents=[rewrite], execution_timeout=timedelta(minutes=5), **RETRY)
 def reassemble(input: SectionInput, ctx: Context) -> dict:
     settings, storage = _deps()
-    with tracing.task(input.run_id, "assemblage", **_regeneration(input, ctx)):
+    with (
+        failures.reported(input.run_id, "reassemble", section_id=input.section_id, scope=ctx.workflow_run_id),
+        tracing.task(input.run_id, "assemblage", user=input.user, **_regeneration(input, ctx)),
+    ):
         return pipeline.assemble(settings, storage, input.run_id)
 
 
 class ChatInput(BaseModel):
     run_id: str
     turn_id: str
-    message: str
+    message: str = ""
     author: str = ""
+    comments: list[dict[str, str]] = []
+    user: str = ""
 
 
 @hatchet.task(name="chat-turn", input_validator=ChatInput, execution_timeout=timedelta(minutes=45))
 def chat_turn(input: ChatInput, ctx: Context) -> dict:
     """Un tour du chat d'affinage : l'agent orchestrateur répond et modifie la spec au besoin."""
     settings, storage = _deps()
-    with tracing.task(
-        input.run_id,
-        "chat",
+    with tracing.task(input.run_id, "chat", user=input.user,
         trace_key=f"{input.run_id}:chat:{input.turn_id}",
         trace_name=f"chat {input.run_id}",
-        input={"message": input.message},
+        input={"message": input.message, "comments": input.comments},
     ):
-        reply = chat.run_turn(settings, storage, input.run_id, input.turn_id, input.message, input.author)
+        reply = chat.run_turn(settings, storage, input.run_id, input.turn_id, input.message, input.author, input.comments)
         tracing.annotate(output={"status": reply["status"], "sections": [c["id"] for c in reply["changed_sections"]]})
     ctx.log(f"Chat {input.turn_id} : {reply['status']}, {len(reply['changed_sections'])} section(s) modifiée(s)")
     return {"status": reply["status"], "changed_sections": reply["changed_sections"]}

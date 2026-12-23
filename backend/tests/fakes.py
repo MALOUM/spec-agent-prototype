@@ -69,6 +69,9 @@ class InMemoryStore:
         for key in [k for k in self.objects if k.startswith(prefix)]:
             del self.objects[key]
 
+    async def delete(self, key: str) -> None:
+        self.objects.pop(key, None)
+
 
 class FakeEngine:
     def __init__(self) -> None:
@@ -76,6 +79,7 @@ class FakeEngine:
         self.states: dict[str, WorkflowState] = {}
         self.cancelled: list[str] = []
         self.down = False
+        self.workers = 1
 
     def _start(self, kind: str, payload: dict[str, Any]) -> str:
         if self.down:
@@ -101,6 +105,9 @@ class FakeEngine:
 
     async def cancel(self, workflow_run_id: str) -> None:
         self.cancelled.append(workflow_run_id)
+
+    async def active_workers(self) -> int:
+        return self.workers
 
     def advance(self, workflow_id: str, *, done: int, status: RunStatus, error: str = "") -> None:
         """Marque les `done` premières étapes terminées, la suivante en cours (ou en échec)."""
@@ -186,6 +193,7 @@ class FakeActivityFeed:
     def __init__(self) -> None:
         self.events: dict[str, list[ActivityEvent]] = {}
         self.deleted: list[str] = []
+        self.failures: dict[tuple[str, str], dict[str, Any]] = {}
 
     def push(self, run_id: str, **data: Any) -> str:
         items = self.events.setdefault(run_id, [])
@@ -196,6 +204,15 @@ class FakeActivityFeed:
     async def read(self, run_id: str, after: str, *, block_ms: int, limit: int) -> list[ActivityEvent]:
         position = int(after.split("-")[0])
         return [e for e in self.events.get(run_id, []) if int(e.id.split("-")[0]) > position][:limit]
+
+    async def ping(self) -> None:
+        return None
+
+    async def failure(self, run_id: str, scope: str = "") -> dict[str, Any] | None:
+        return self.failures.get((run_id, scope))
+
+    async def forget_failure(self, run_id: str) -> None:
+        self.failures.pop((run_id, ""), None)
 
     async def delete(self, run_id: str) -> None:
         self.deleted.append(run_id)

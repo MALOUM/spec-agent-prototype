@@ -345,5 +345,12 @@ def reset_store(replacement: PromptStore | None = None) -> None:
 def render(spec: PromptSpec, **variables: str) -> str:
     """Texte du prompt, variables remplacées : version figée du run en cours, sinon version courante."""
     pinned = runctx.current().prompts.get(spec.name)
-    text = pinned["text"] if pinned and pinned.get("text") else store().get(spec.name)[0]
+    if pinned and pinned.get("text"):
+        text, version = pinned["text"], pinned.get("version")
+    else:
+        text, version = store().get(spec.name)
+    # La génération qui suit est liée à ce prompt et à cette version dans Langfuse.
+    from . import llmtrace
+
+    llmtrace.note_prompt(spec.name, version)
     return fill(text, variables)

@@ -172,3 +172,72 @@ def test_un_outil_reste_sous_l_agent_meme_appele_depuis_un_autre_contexte(spans)
     found = by_name(spans)
     assert found["outil"].parent.span_id == found["agent"].context.span_id
     assert made["tool"].__name__ == "tool"
+
+
+def test_les_etapes_d_un_run_ont_une_racine_commune(spans):
+    with tracing.task("run-racine", "plan", user="lea@example.com"):
+        pass
+    with tracing.task("run-racine", "relecture", user="lea@example.com"):
+        pass
+    tracing.run_root("run-racine", user="lea@example.com", output={"citations": 3})
+    root = by_name(spans)["spec run-racine"]
+    assert root.parent is None
+    assert format(root.context.span_id, "016x") == tracing.root_span_id("run-racine")
+    assert root.attributes["user.id"] == "lea@example.com"
+    assert root.attributes["langfuse.observation.output"] == '{"citations": 3}'
+    for step in ("plan", "relecture"):
+        span = by_name(spans)[step]
+        assert span.parent.span_id == root.context.span_id and span.context.trace_id == root.context.trace_id
+        assert span.attributes["user.id"] == "lea@example.com"
+    # Le SDK retrouve son générateur d'identifiants : les observations suivantes ont les leurs.
+    with tracing.task("run-racine", "assemblage"):
+        pass
+    assert by_name(spans)["assemblage"].context.span_id != root.context.span_id
+
+
+def test_un_appel_au_modele_devient_une_generation_avec_modele_prompt_et_cache(spans):
+    from spec_agent import llmtrace
+
+    assert llmtrace.model_name("openrouter/anthropic/claude-sonnet-5.5") == "claude-sonnet-5-5"
+    assert llmtrace.model_name("openai/gpt-4.1-mini") == "gpt-4-1-mini"
+    assert llmtrace.usage_details(
+        {"inputTokens": 1000, "outputTokens": 50, "cacheReadInputTokens": 700, "cacheWriteInputTokens": 200}
+    ) == {"input": 100, "output": 50, "cache_read_input_tokens": 700, "cache_creation_input_tokens": 200}
+    # Fournisseur qui compte le cache à part de l'entrée : rien n'est retranché.
+    assert llmtrace.usage_details({"inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 700})["input"] == 10
+
+    long_context = "x" * 50_000
+    with tracing.task("run-gen", "relecture"):
+        llmtrace.note_prompt("spec-review-verify", 3)
+        messages = [{"role": "system", "content": long_context}, {"role": "user", "content": "Vérifie."}]
+        with llmtrace.generation("contrôle des citations", "openrouter/anthropic/claude-haiku-5.5", messages) as observed:
+            observed.finish('{"items": []}', {"inputTokens": 12, "outputTokens": 4})
+    span = by_name(spans)["contrôle des citations"]
+    assert span.parent.span_id == by_name(spans)["relecture"].context.span_id
+    assert span.attributes["langfuse.observation.type"] == "generation"
+    assert span.attributes["langfuse.observation.model.name"] == "claude-haiku-5-5"
+    assert span.attributes["langfuse.observation.prompt.name"] == "spec-review-verify"
+    assert span.attributes["langfuse.observation.prompt.version"] == 3
+    assert '"input": 12' in span.attributes["langfuse.observation.usage_details"]
+    assert len(span.attributes["langfuse.observation.input"]) < 20_000  # le contexte du dépôt est abrégé
+
+
+def test_le_cout_est_envoye_avec_la_generation(spans):
+    from spec_agent import llmtrace
+
+    usage = {"input": 1000, "output": 100, "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 2000}
+    # Modèle connu de LiteLLM derrière un fournisseur sans tarif fixe : détail par les tarifs du modèle.
+    cost = llmtrace.cost_details("openrouter/anthropic/claude-sonnet-5.5", usage)
+    assert cost["input"] == pytest.approx(0.002) and cost["output"] == pytest.approx(0.001)
+    assert cost["cache_read_input_tokens"] == pytest.approx(0.001)
+    assert cost["cache_creation_input_tokens"] == pytest.approx(0.005)
+    assert cost["total"] == pytest.approx(0.009)
+    # Le montant facturé par le fournisseur l'emporte pour le total.
+    assert llmtrace.cost_details("openrouter/anthropic/claude-sonnet-5.5", usage, 0.0123)["total"] == 0.0123
+    assert llmtrace.cost_details("modele-inconnu", usage, 0.5) == {"total": 0.5}
+    assert llmtrace.cost_details("modele-inconnu", usage) == {}
+
+    with tracing.task("run-cout", "relecture"):
+        with llmtrace.generation("appel", "anthropic/claude-haiku-5-5", [{"role": "user", "content": "x"}]) as observed:
+            observed.finish("ok", {"inputTokens": 10, "outputTokens": 2}, 0.00042)
+    assert '"total": 0.00042' in by_name(spans)["appel"].attributes["langfuse.observation.cost_details"]

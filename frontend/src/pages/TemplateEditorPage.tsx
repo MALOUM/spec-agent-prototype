@@ -129,7 +129,7 @@ function Editor({ template }: { template: Template | null }) {
     <form onSubmit={submit}>
       <PageHeader
         back={
-          <Link to="/templates" className="inline-flex items-center gap-1.5 text-muted hover:text-ink">
+          <Link to="/templates" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
             <ArrowLeft className="size-4" aria-hidden />
             Templates
           </Link>

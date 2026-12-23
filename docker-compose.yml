@@ -20,11 +20,16 @@ x-app-env: &app-env
   LLM_MODEL_INDEX: openai/spec-indexer
   LLM_MODEL_REVIEW: openai/spec-reviewer
   LLM_MODEL_LABEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
+  LLM_MODEL_INDEX_LABEL: ${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
+  LLM_MODEL_REVIEW_LABEL: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
+  REVIEW_REASONING_CITATIONS: ${REVIEW_REASONING_CITATIONS:-low}
+  REVIEW_REASONING_COHERENCE: ${REVIEW_REASONING_COHERENCE:-low}
   LLM_API_BASE: http://litellm:4000/v1
   LLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-spec-agent-dev}
   LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-16000}
   # Traces : chaque appel porte le run (session), la tâche (trace) et des étiquettes.
-  LLM_TRACE_METADATA: "true"
+  # Les générations sont tracées par le worker (llmtrace.py) : le proxy n'a rien à recevoir.
+  LLM_TRACE_METADATA: "false"
   # Facultatif : double les spans du worker vers un collecteur OpenTelemetry (en plus de Langfuse).
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
@@ -36,7 +41,7 @@ x-app-env: &app-env
   LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-spec-agent-dev}
   GITHUB_TOKEN: ${GITHUB_TOKEN:-}
   SPEC_LANGUAGE: ${SPEC_LANGUAGE:-français}
-  WORKER_SLOTS: ${WORKER_SLOTS:-4}
+  WORKER_SLOTS: ${WORKER_SLOTS:-8}
   REPO_PACK_MAX_TOKENS: ${REPO_PACK_MAX_TOKENS:-120000}
   PROMPT_CACHE: ${PROMPT_CACHE:-true}
   INDEX_ENABLED: ${INDEX_ENABLED:-true}

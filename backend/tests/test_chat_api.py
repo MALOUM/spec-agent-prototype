@@ -133,3 +133,32 @@ async def test_chat_requires_authentication_and_csrf(client: Client, fakes: Fake
     client.csrf = token
     client.cookies.clear()
     assert (await client.get(url)).status_code == 401
+
+
+async def test_chat_accepts_comments_on_highlighted_passages(client: Client, fakes: Fakes) -> None:
+    run = await finished_run(client, fakes)
+    url = f"/api/v1/runs/{run['id']}/chat"
+    note = {
+        "section_id": "architecture",
+        "quote": "  le worker lit S3  ",
+        "comment": "Précise le format.",
+        "prefix": "x" * 150,
+        "suffix": "y" * 150,
+    }
+    # Ni message ni commentaire, section inconnue, trop de commentaires : refusés.
+    assert (await client.post(url, json={"message": ""})).status_code == 422
+    assert (
+        await client.post(url, json={"comments": [{**note, "section_id": "inconnue"}]})
+    ).status_code == 422
+    assert (await client.post(url, json={"comments": [note] * 11})).status_code == 422
+
+    sent = await client.post(url, json={"comments": [note]})
+    assert sent.status_code == 202
+    message = sent.json()["messages"][0]
+    assert message["text"] == ""
+    assert message["comments"] == [
+        {"section_id": "architecture", "quote": "le worker lit S3", "comment": "Précise le format."}
+    ]
+    started = fakes.engine.started[-1]["comments"]
+    assert started[0]["quote"] == "le worker lit S3"
+    assert len(started[0]["prefix"]) == 80 and len(started[0]["suffix"]) == 80

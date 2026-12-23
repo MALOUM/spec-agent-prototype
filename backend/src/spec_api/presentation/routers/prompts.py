@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Path, Query
 
 from spec_api.application.auth import AuthContext
 from spec_api.application.prompts import PromptUseCases
@@ -25,6 +25,17 @@ async def get_prompt(
     version: Annotated[int | None, Query(ge=1)] = None,
 ) -> PromptOut:
     return PromptOut.of(await prompts.get(name, version), prompts.url(name))
+
+
+@router.post("/{name}/versions/{version}/restore", status_code=201)
+async def restore_prompt(
+    name: str,
+    version: Annotated[int, Path(ge=1)],
+    context: FromDishka[AuthContext],
+    prompts: FromDishka[PromptUseCases],
+) -> PromptOut:
+    restored = await prompts.restore(context.user, name, version)
+    return PromptOut.of(restored, prompts.url(name))
 
 
 @router.post("/{name}/versions", status_code=201)

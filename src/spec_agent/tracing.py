@@ -21,18 +21,23 @@ configuration (clés) et de gros volumes de code. Chaque observation choisit ce 
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
 import logging
 import os
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from langfuse import Langfuse, get_client, is_langfuse_span, observe, propagate_attributes
 from opentelemetry import context as otel_context
+from opentelemetry.sdk.trace.id_generator import IdGenerator
 
 from .config import Settings
 
-__all__ = ["observe", "setup", "enabled", "task", "annotate", "current_ids", "carry_context", "bound", "flush"]
+__all__ = ["observe", "setup", "enabled", "task", "run_root", "annotate", "current_ids", "carry_context", "bound", "flush"]
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +102,78 @@ def run_trace_id(key: str) -> str:
     return Langfuse.create_trace_id(seed=key)
 
 
+def root_span_id(run_id: str) -> str:
+    """Identifiant de l'observation racine d'un run : toutes ses tâches s'y rattachent."""
+    return hashlib.sha256(f"{run_id}:racine".encode()).hexdigest()[:16]
+
+
+def _run_started(run_id: str) -> int | None:
+    """Début du run en nanosecondes, lu dans son identifiant (`AAAAMMJJ-HHMMSS-…`, UTC)."""
+    try:
+        started = datetime.strptime(run_id[:15], "%Y%m%d-%H%M%S").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return int(started.timestamp() * 1_000_000_000)
+
+
+class _FixedIds(IdGenerator):
+    def __init__(self, trace_id: str, span_id: str) -> None:
+        self._trace_id, self._span_id = int(trace_id, 16), int(span_id, 16)
+
+    def generate_trace_id(self) -> int:
+        return self._trace_id
+
+    def generate_span_id(self) -> int:
+        return self._span_id
+
+
+_root_lock = threading.Lock()
+
+
+def run_root(run_id: str, *, user: str = "", output: Any = None, failed: bool = False) -> None:
+    """Émet l'observation racine du run, sous laquelle se rangent toutes ses étapes.
+
+    Les étapes tournent dans des tâches Hatchet distinctes : aucune ne peut garder la racine
+    ouverte. Son identifiant est donc dérivé du `run_id`, les étapes s'y rattachent d'avance, et
+    elle est émise une seule fois, quand le run se termine (assemblage, ou tâche d'échec), avec
+    la durée complète et le bilan.
+    """
+    if not _ready:
+        from .config import load_settings
+
+        setup(load_settings())
+    if not _enabled:
+        return
+    try:
+        tracer = get_client()._otel_tracer  # noqa: SLF001 - le SDK ne permet pas de choisir l'identifiant
+        attributes: dict[str, Any] = {
+            "langfuse.observation.type": "chain",
+            "langfuse.trace.name": f"spec {run_id}",
+            "langfuse.trace.tags": ["spec-agent"],
+            "session.id": run_id,
+        }
+        if user:
+            attributes["user.id"] = user
+        if output is not None:
+            attributes["langfuse.observation.output"] = json.dumps(output, ensure_ascii=False, default=str)
+        if failed:
+            attributes["langfuse.observation.level"] = "ERROR"
+            attributes["langfuse.observation.status_message"] = "Le run a échoué."
+        with _root_lock:
+            previous = tracer.id_generator
+            tracer.id_generator = _FixedIds(run_trace_id(run_id), root_span_id(run_id))
+            try:
+                span = tracer.start_span(
+                    f"spec {run_id}", context=otel_context.Context(), start_time=_run_started(run_id), attributes=attributes
+                )
+            finally:
+                tracer.id_generator = previous
+        span.end()
+        flush()
+    except Exception as exc:  # l'observabilité ne doit jamais faire échouer une tâche
+        log.warning("Racine de trace non émise : %s", exc)
+
+
 @contextmanager
 def task(
     run_id: str,
@@ -107,6 +184,7 @@ def task(
     section_id: str = "",
     input: Any = None,
     metadata: dict[str, str] | None = None,
+    user: str = "",
 ) -> Iterator[None]:
     """Observation racine d'une tâche Hatchet, dans la trace et la session du run.
 
@@ -130,13 +208,18 @@ def task(
     try:
         with (
             client.start_as_current_observation(
-                trace_context={"trace_id": run_trace_id(trace_key or run_id)},
+                # Les étapes du run se rangent sous sa racine ; une régénération ou un tour de chat
+                # a sa propre trace, dont la tâche est la racine.
+                trace_context={"trace_id": run_trace_id(trace_key or run_id)}
+                if trace_key
+                else {"trace_id": run_trace_id(run_id), "parent_span_id": root_span_id(run_id)},
                 name=name,
                 as_type="chain",
                 input=input,
             ),
             propagate_attributes(
                 session_id=run_id,
+                user_id=user or None,
                 trace_name=trace_name or f"spec {run_id}",
                 tags=["spec-agent"],
                 metadata=attributes,

@@ -118,13 +118,34 @@ class WorkflowState:
 
 class WorkflowEngine(Protocol):
     async def start_generation(
-        self, *, run_id: str, template_key: str, repo: str, ref: str, source_zip_key: str, language: str
+        self,
+        *,
+        run_id: str,
+        template_key: str,
+        repo: str,
+        ref: str,
+        source_zip_key: str,
+        language: str,
+        user: str,
+        resume: bool = False,
     ) -> str: ...
 
-    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str) -> str: ...
-    async def start_chat(self, *, run_id: str, turn_id: str, message: str, author: str) -> str: ...
+    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str, user: str) -> str: ...
+    async def start_chat(
+        self,
+        *,
+        run_id: str,
+        turn_id: str,
+        message: str,
+        author: str,
+        comments: list[dict[str, str]],
+        user: str,
+    ) -> str: ...
     async def get_state(self, workflow_run_id: str) -> WorkflowState: ...
     async def cancel(self, workflow_run_id: str) -> None: ...
+    async def active_workers(self) -> int:
+        """Nombre de workers connectés à l'orchestrateur et prêts à traiter des tâches."""
+        ...
 
 
 # -- stockage -----------------------------------------------------------------------
@@ -141,6 +162,7 @@ class ArtifactStore(Protocol):
     async def upload_file(self, key: str, path: Path) -> None: ...
     async def download_file(self, key: str, path: Path) -> None: ...
     async def delete_prefix(self, prefix: str) -> None: ...
+    async def delete(self, key: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -209,6 +231,12 @@ class ActivityFeed(Protocol):
         ...
 
     async def delete(self, run_id: str) -> None: ...
+    async def failure(self, run_id: str, scope: str = "") -> dict[str, Any] | None:
+        """Cause d'un échec notée par le worker, quand le stockage n'a pas pu la recevoir."""
+        ...
+
+    async def forget_failure(self, run_id: str) -> None: ...
+    async def ping(self) -> None: ...
 
 
 class TraceStore(Protocol):

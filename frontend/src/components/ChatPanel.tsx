@@ -6,6 +6,7 @@ import { type ActivityState, chatScope } from "../lib/activity";
 import { api } from "../lib/api";
 import type { Citation } from "../lib/citations";
 import { cn } from "../lib/cn";
+import type { PassageNote } from "../lib/passage";
 import type { Chat, ChatMessage } from "../lib/types";
 import { ScopeStream, ToolGroup } from "./LiveActivity";
 import { Markdown } from "./Markdown";
@@ -80,6 +81,9 @@ export function ChatPanel({
   chat,
   activity,
   sections,
+  notes,
+  onRemoveNote,
+  onNotesSent,
   onClose,
   onCitation,
   onOpenSection,
@@ -88,6 +92,10 @@ export function ChatPanel({
   chat: Chat | undefined;
   activity: ActivityState;
   sections: { id: string; title: string }[];
+  /** Commentaires posés sur des passages de la spec, en attente d'envoi. */
+  notes: PassageNote[];
+  onRemoveNote: (id: string) => void;
+  onNotesSent: () => void;
   onClose: () => void;
   onCitation: (citation: Citation) => void;
   onOpenSection: (id: string) => void;
@@ -103,9 +111,10 @@ export function ChatPanel({
   const liveScope = pendingTurn ? activity.scopes[chatScope(pendingTurn)] : undefined;
 
   const send = useMutation({
-    mutationFn: (message: string) => api.chatSend(runId, message),
+    mutationFn: (message: string) => api.chatSend(runId, message, notes),
     onSuccess: (data) => {
       setDraft("");
+      onNotesSent();
       queryClient.setQueryData(["chat", runId], data);
     },
     onError: (error) => toast.error(error),
@@ -115,7 +124,7 @@ export function ChatPanel({
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     const message = draft.trim();
-    if (!message || busy) return;
+    if ((!message && notes.length === 0) || busy) return;
     send.mutate(message);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -137,6 +146,7 @@ export function ChatPanel({
     input.current?.focus();
   }, []);
 
+  const empty = !draft.trim() && notes.length === 0;
   const firstSection = sections[0]?.title;
   const suggestions = [
     "Où sont gérés les erreurs et les cas limites dans ce dépôt ?",
@@ -196,9 +206,21 @@ export function ChatPanel({
         {messages.map((message) =>
           message.role === "user" ? (
             <div key={message.id} className="flex justify-end">
-              <p className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-3.5 py-2 text-sm break-words whitespace-pre-wrap">
-                {message.text}
-              </p>
+              <div className="max-w-[85%] space-y-2 rounded-2xl rounded-br-md bg-accent-soft px-3.5 py-2 text-sm break-words">
+                {message.comments.map((note, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    onClick={() => onOpenSection(note.section_id)}
+                    title="Afficher la section"
+                    className="block w-full text-left"
+                  >
+                    <span className="line-clamp-3 border-l-2 border-warn pl-2 text-xs text-muted">{note.quote}</span>
+                    <span className="mt-1 block whitespace-pre-wrap">{note.comment}</span>
+                  </button>
+                ))}
+                {message.text && <p className="whitespace-pre-wrap">{message.text}</p>}
+              </div>
             </div>
           ) : (
             <AgentMessage key={message.id} message={message} onCitation={onCitation} onOpenSection={onOpenSection} />
@@ -213,6 +235,31 @@ export function ChatPanel({
       </div>
 
       <form onSubmit={submit} className="border-t border-line p-3">
+        {notes.length > 0 && (
+          <ul aria-label="Commentaires à envoyer" className="mb-2 max-h-48 space-y-1.5 overflow-y-auto">
+            {notes.map((note) => (
+              <li key={note.id} className="flex items-start gap-2 rounded-xl border border-line bg-canvas px-2.5 py-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onOpenSection(note.section_id)}
+                  title={`Afficher « ${note.section_title} »`}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span className="line-clamp-2 border-l-2 border-warn pl-2 text-muted">{note.quote}</span>
+                  <span className="mt-1 line-clamp-3 block text-ink">{note.comment}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRemoveNote(note.id)}
+                  aria-label="Retirer ce commentaire"
+                  className="grid size-5 shrink-0 place-items-center rounded-md text-muted hover:bg-raised hover:text-ink"
+                >
+                  <X className="size-3.5" aria-hidden />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <div className="flex items-end gap-2 rounded-2xl border border-line bg-canvas px-3 py-2 focus-within:border-accent">
           <label htmlFor="chat-message" className="sr-only">
             Message à l'agent
@@ -224,22 +271,26 @@ export function ChatPanel({
             onChange={(event) => setDraft(event.target.value.slice(0, MAX_CHARS))}
             onKeyDown={onKeyDown}
             rows={Math.min(6, Math.max(1, draft.split("\n").length))}
-            placeholder={busy ? "L'agent répond…" : "Question ou modification à apporter…"}
+            placeholder={
+              busy ? "L'agent répond…" : notes.length > 0 ? "Ajouter un mot (facultatif)…" : "Question ou modification à apporter…"
+            }
             className="max-h-40 min-h-6 flex-1 resize-none bg-transparent text-sm leading-6 outline-none placeholder:text-faint"
           />
           <button
             type="submit"
-            disabled={busy || !draft.trim()}
+            disabled={busy || empty}
             aria-label="Envoyer"
             className={cn(
               "grid size-8 shrink-0 place-items-center rounded-full transition-colors",
-              busy || !draft.trim() ? "bg-raised text-faint" : "bg-accent text-on-accent hover:bg-accent-strong",
+              busy || empty ? "bg-raised text-faint" : "bg-accent text-on-accent hover:bg-accent-strong",
             )}
           >
             <ArrowUp className="size-4" aria-hidden />
           </button>
         </div>
-        <p className="mt-1.5 px-1 text-xs text-faint">Entrée pour envoyer, Maj + Entrée pour aller à la ligne.</p>
+        <p className="mt-1.5 px-1 text-xs text-faint">
+          Entrée pour envoyer. Surlignez un passage de la spec pour le commenter.
+        </p>
       </form>
     </aside>
   );

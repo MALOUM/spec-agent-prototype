@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from spec_api.domain.errors import UpstreamError
+from spec_api.domain.errors import ConflictError, UpstreamError
 from spec_api.domain.prompts import PromptSummary, PromptVersion, check_prompt_name, validate_prompt_text
 from spec_api.domain.users import User
 
@@ -40,3 +40,13 @@ class PromptUseCases:
         current = await self._registry.get(check_prompt_name(name))
         validate_prompt_text(text, current.variables)
         return await self._registry.publish(current, text, commit_message.strip()[:200])
+
+    async def restore(self, actor: User, name: str, version: int) -> PromptVersion:
+        """Remet en production le texte d'une version passée, sous un nouveau numéro de version."""
+        require_admin(actor)
+        self._require_enabled()
+        current = await self._registry.get(check_prompt_name(name))
+        if version == current.version:
+            raise ConflictError(f"La version {version} est déjà celle de production.")
+        old = await self._registry.get(name, version)
+        return await self._registry.publish(current, old.text, f"Retour à la version {version}")

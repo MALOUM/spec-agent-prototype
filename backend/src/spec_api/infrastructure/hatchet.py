@@ -40,6 +40,11 @@ def task_name(task: Any) -> str:
     return str(getattr(task, "display_name", "") or "").rsplit("-", 1)[0]
 
 
+def _worker_is_active(worker: Any) -> bool:
+    status = str(getattr(getattr(worker, "status", ""), "value", getattr(worker, "status", "")) or "").upper()
+    return status == "ACTIVE"
+
+
 class HatchetWorkflowEngine:
     def __init__(self, *, token: str, token_file: str) -> None:
         self._token = token
@@ -72,7 +77,16 @@ class HatchetWorkflowEngine:
         return str(details.run.metadata.id)
 
     async def start_generation(
-        self, *, run_id: str, template_key: str, repo: str, ref: str, source_zip_key: str, language: str
+        self,
+        *,
+        run_id: str,
+        template_key: str,
+        repo: str,
+        ref: str,
+        source_zip_key: str,
+        language: str,
+        user: str,
+        resume: bool = False,
     ) -> str:
         payload = {
             "run_id": run_id,
@@ -81,15 +95,33 @@ class HatchetWorkflowEngine:
             "ref": ref,
             "source_zip_key": source_zip_key,
             "language": language,
+            "user": user,
+            "resume": resume,
         }
         return await self._create(GENERATE_WORKFLOW, payload, {"run_id": run_id})
 
-    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str) -> str:
-        payload = {"run_id": run_id, "section_id": section_id, "feedback": feedback}
+    async def start_regeneration(self, *, run_id: str, section_id: str, feedback: str, user: str) -> str:
+        payload = {"run_id": run_id, "section_id": section_id, "feedback": feedback, "user": user}
         return await self._create(REGENERATE_WORKFLOW, payload, {"run_id": run_id, "section_id": section_id})
 
-    async def start_chat(self, *, run_id: str, turn_id: str, message: str, author: str) -> str:
-        payload = {"run_id": run_id, "turn_id": turn_id, "message": message, "author": author}
+    async def start_chat(
+        self,
+        *,
+        run_id: str,
+        turn_id: str,
+        message: str,
+        author: str,
+        comments: list[dict[str, str]],
+        user: str,
+    ) -> str:
+        payload = {
+            "run_id": run_id,
+            "turn_id": turn_id,
+            "message": message,
+            "author": author,
+            "comments": comments,
+            "user": user,
+        }
         return await self._create(CHAT_WORKFLOW, payload, {"run_id": run_id, "turn_id": turn_id})
 
     async def get_state(self, workflow_run_id: str) -> WorkflowState:
@@ -111,6 +143,14 @@ class HatchetWorkflowEngine:
         return WorkflowState(
             status=_status(details.run.status), tasks=tasks, error=str(details.run.error_message or "")
         )
+
+    async def active_workers(self) -> int:
+        hatchet = await self._hatchet()
+        try:
+            listing = await hatchet.workers.aio_list()
+        except Exception as exc:
+            raise UpstreamError(f"Hatchet ne répond pas : {type(exc).__name__}") from exc
+        return sum(1 for worker in listing or [] if _worker_is_active(worker))
 
     async def cancel(self, workflow_run_id: str) -> None:
         hatchet = await self._hatchet()

@@ -131,6 +131,18 @@ def extract_zip(zip_path: Path, dest: Path) -> Path:
         return dest
 
 
+# Fichiers de configuration donnés d'office aux agents quand le dépôt est lu par sa carte.
+PROJECT_FILES = frozenset(
+    {
+        "pyproject.toml", "setup.cfg", "setup.py", "requirements.txt", "tox.ini", "noxfile.py", "package.json",
+        "tsconfig.json", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile",
+        "composer.json", "Makefile", "Dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yaml",
+        ".pre-commit-config.yaml", ".gitlab-ci.yml",
+    }
+)  # fmt: skip
+PROJECT_GLOBS = (".github/workflows/*.yml", ".github/workflows/*.yaml")
+
+
 class RepoExplorer:
     """Exploration en lecture seule d'un repo extrait. Aucun code du repo n'est exécuté."""
 
@@ -237,6 +249,27 @@ class RepoExplorer:
         if end < total:
             header += f" (suite : start_line={end + 1})"
         return header + "\n" + "\n".join(rows)
+
+    def project_files(self, max_chars: int = 48_000, max_lines: int = 250) -> str:
+        """Fichiers de configuration du projet, numérotés comme le fait `read_file`.
+
+        Presque toutes les sections les consultent (dépendances, outils, intégration continue) :
+        les donner une fois dans le contexte commun évite que chacune les relise.
+        """
+        chosen = []
+        for file in self.iter_files():
+            rel = self.rel(file)
+            if (rel in PROJECT_FILES or any(fnmatch.fnmatch(rel, glob) for glob in PROJECT_GLOBS)) and self.is_text(file):
+                chosen.append(rel)
+        parts: list[str] = []
+        used = 0
+        for rel in sorted(chosen, key=lambda r: (r.count("/"), r)):
+            text = self.read_file(rel, 1, max_lines)
+            if used + len(text) > max_chars:
+                continue
+            parts.append(text)
+            used += len(text)
+        return "\n\n".join(parts)
 
     def find_files(self, glob: str, max_results: int = 200) -> str:
         matches = []
