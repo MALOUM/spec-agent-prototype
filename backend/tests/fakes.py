@@ -15,6 +15,7 @@ from spec_api.application.ports import (
     ActivityFeed,
     ArtifactStore,
     HealthProbe,
+    JiraGateway,
     ModelCatalog,
     PromptRegistry,
     RepoArchive,
@@ -28,6 +29,15 @@ from spec_api.application.ports import (
     XrayIssue,
 )
 from spec_api.domain.errors import NotFoundError, UpstreamError
+from spec_api.domain.jira import (
+    IssueDraft,
+    IssueRef,
+    JiraAccount,
+    JiraError,
+    JiraIssueGoneError,
+    JiraIssueType,
+    JiraProject,
+)
 from spec_api.domain.prompts import PromptSummary, PromptVersion
 from spec_api.domain.runs import STEPS, RunStatus
 from spec_api.infrastructure.s3 import ZipRepoArchive
@@ -109,8 +119,14 @@ class FakeEngine:
     async def start_qa_generate(self, **payload: Any) -> str:
         return self._start("qa-generate", payload)
 
+    async def start_backlog(self, **payload: Any) -> str:
+        return self._start("backlog", payload)
+
+    async def start_backlog_refine(self, **payload: Any) -> str:
+        return self._start("backlog-refine", payload)
+
     def finish(self, workflow_id: str, status: RunStatus = RunStatus.COMPLETED, error: str = "") -> None:
-        """Termine une tâche unique (agent QA)."""
+        """Termine un workflow à tâche unique (backlog, affinage)."""
         task = WorkflowTask(name="task", status=status, error=error)
         self.states[workflow_id] = WorkflowState(status=status, tasks=[task], error=error)
 
@@ -280,6 +296,61 @@ class FakeXray:
         self.plans[plan_id]["executions"] += execution_ids
 
 
+class FakeJira:
+    """Jira en mémoire : garde les tickets créés, dans l'ordre, avec leur parent."""
+
+    base_url = "https://exemple.atlassian.net"
+
+    def __init__(self) -> None:
+        self.enabled = True
+        self.issues: dict[str, IssueDraft] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.refuse: set[str] = set()
+        self.gone: set[str] = set()
+        self.error: JiraError | None = None
+        self.types = [
+            JiraIssueType(id="10000", name="Epic", level=1),
+            JiraIssueType(id="10001", name="Story", level=0),
+            JiraIssueType(id="10002", name="Sous-tâche", level=-1, subtask=True),
+        ]
+
+    def browse_url(self, key: str) -> str:
+        return f"{self.base_url}/browse/{key}"
+
+    def _check(self) -> None:
+        if self.error:
+            raise self.error
+
+    async def myself(self) -> JiraAccount:
+        self._check()
+        return JiraAccount(display_name="Compte de service", email="service@example.com")
+
+    async def projects(self) -> list[JiraProject]:
+        self._check()
+        return [JiraProject(key="DEMO", name="Démonstration"), JiraProject(key="WEB", name="Site web")]
+
+    async def issue_types(self, project_key: str) -> list[JiraIssueType]:
+        self._check()
+        return list(self.types)
+
+    async def create_issue(self, draft: IssueDraft) -> IssueRef:
+        self._check()
+        if draft.summary in self.refuse:
+            raise JiraError(f"Jira a refusé de créer le ticket « {draft.summary} » (HTTP 400).")
+        key = f"{draft.project_key}-{len(self.issues) + 1}"
+        self.issues[key] = draft
+        self.calls.append(("create", key))
+        return IssueRef(key=key, url=self.browse_url(key))
+
+    async def update_issue(self, key: str, draft: IssueDraft) -> IssueRef:
+        self._check()
+        if key in self.gone or key not in self.issues:
+            raise JiraIssueGoneError(f"Le ticket {key} n'existe plus dans Jira.")
+        self.issues[key] = draft
+        self.calls.append(("update", key))
+        return IssueRef(key=key, url=self.browse_url(key))
+
+
 class Fakes:
     def __init__(self) -> None:
         self.xray = FakeXray()
@@ -287,6 +358,7 @@ class Fakes:
         self.store = InMemoryStore()
         self.engine = FakeEngine()
         self.langfuse = FakeLangfuse()
+        self.jira = FakeJira()
 
 
 class FakeGatewayProvider(Provider):
@@ -307,6 +379,10 @@ class FakeGatewayProvider(Provider):
     @provide
     def engine(self) -> WorkflowEngine:
         return self._fakes.engine
+
+    @provide
+    def jira(self) -> JiraGateway:
+        return self._fakes.jira
 
     @provide
     def prompts(self) -> PromptRegistry:

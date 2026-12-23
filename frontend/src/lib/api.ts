@@ -4,6 +4,8 @@ import type { PassageNote } from "./passage";
 
 import type {
   Chat,
+  JiraProject,
+  JiraStatus,
   Prompt,
   PromptSummary,
   Regeneration,
@@ -122,6 +124,9 @@ async function empty(path: string, options?: RequestOptions): Promise<void> {
   await send(path, options);
 }
 
+/** Appels JSON avec session et jeton CSRF, pour les modules d'API propres à une application. */
+export const http = { json, empty };
+
 /** Dépôt d'un fichier brut avec suivi de progression (fetch ne sait pas encore le faire à l'envoi). */
 export function uploadFile<T>(
   path: string,
@@ -164,9 +169,6 @@ export function uploadFile<T>(
 function uploadZip(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<Upload> {
   return uploadFile<Upload>("/uploads/repo-zip", file, "application/zip", onProgress, signal);
 }
-
-/** Appels bruts, pour les applications du portail qui gardent leurs propres routes (`apps/<id>/api.ts`). */
-export const http = { json, empty };
 
 export const api = {
   // -- session
@@ -233,6 +235,10 @@ export const api = {
     json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions`, { method: "POST", body: { text, commit_message } }),
   restorePrompt: (name: string, version: number) =>
     json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions/${version}/restore`, { method: "POST" }),
+
+  // -- Jira (commun aux applications)
+  jiraStatus: () => json<JiraStatus>("/jira/status"),
+  jiraProjects: () => json<JiraProject[]>("/jira/projects"),
 
   // -- système
   systemStatus: () => json<SystemStatus>("/system/status"),

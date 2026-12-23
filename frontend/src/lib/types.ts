@@ -273,3 +273,18 @@ export interface SystemStatus {
   prompts_enabled: boolean;
   max_upload_mb: number;
 }
+
+/** Connexion Jira du portail, commune aux applications qui y envoient leur travail. */
+export interface JiraStatus {
+  configured: boolean;
+  connected: boolean;
+  base_url: string;
+  account: string;
+  default_project: string;
+  error: string;
+}
+
+export interface JiraProject {
+  key: string;
+  name: string;
+}

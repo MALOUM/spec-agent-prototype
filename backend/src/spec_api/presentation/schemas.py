@@ -7,8 +7,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from spec_api.application.jira import JiraStatus
+from spec_api.application.po import BacklogView, PushReport
 from spec_api.application.ports import ServiceHealth, SourceExcerpt, TraceSummary
 from spec_api.application.runs import ChatView, RunDetail, SectionVersion, SectionView, UploadedZip
+from spec_api.domain.po import Backlog
 from spec_api.domain.prompts import PromptSummary, PromptVersion
 from spec_api.domain.runs import Regeneration, Run
 from spec_api.domain.templates import ParsedTemplate, Template, parse_template
@@ -489,3 +492,204 @@ class SystemStatusOut(BaseModel):
     models: list[str]
     prompts_enabled: bool
     max_upload_mb: int
+
+
+# -- Jira ---------------------------------------------------------------------------
+
+
+class JiraStatusOut(BaseModel):
+    configured: bool
+    connected: bool
+    base_url: str
+    account: str
+    default_project: str
+    error: str
+
+    @classmethod
+    def of(cls, status: JiraStatus) -> JiraStatusOut:
+        return cls(**status.__dict__)
+
+
+class JiraProjectOut(BaseModel):
+    key: str
+    name: str
+
+
+# -- agent PO -------------------------------------------------------------------------
+
+
+class BacklogCreateIn(Input):
+    title: str = Field(min_length=1, max_length=160)
+    document_name: str = Field(default="", max_length=200)
+    content: str = Field(min_length=1, max_length=1_000_000)
+    language: str = Field(default="", max_length=40)
+
+
+class StoryIn(Input):
+    id: str = Field(default="", max_length=40)
+    title: str = Field(default="", max_length=200)
+    as_a: str = Field(default="", max_length=200)
+    i_want: str = Field(default="", max_length=600)
+    so_that: str = Field(default="", max_length=600)
+    acceptance_criteria: list[str] = Field(default_factory=list, max_length=20)
+    priority: Literal["high", "medium", "low"] = "medium"
+    points: int | None = None
+    source: str = Field(default="", max_length=200)
+
+
+class EpicIn(Input):
+    id: str = Field(default="", max_length=40)
+    title: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=4000)
+    scope: str = Field(default="", max_length=600)
+    stories: list[StoryIn] = Field(default_factory=list, max_length=60)
+
+
+class BacklogSaveIn(Input):
+    title: str = Field(min_length=1, max_length=160)
+    epics: list[EpicIn] = Field(max_length=40)
+    # Version lue par l'écran : l'enregistrement est refusé si le backlog a changé depuis.
+    version: int = Field(ge=1)
+
+
+class BacklogRefineIn(Input):
+    scope: Literal["story", "epic", "new_epic"]
+    epic_id: str = Field(default="", max_length=40)
+    story_id: str = Field(default="", max_length=40)
+    instruction: str = Field(min_length=1, max_length=2000)
+
+
+class BacklogPushIn(Input):
+    project_key: str = Field(min_length=2, max_length=20)
+    # Vide : tout le backlog. Sinon cet epic et ses stories.
+    epic_id: str = Field(default="", max_length=40)
+
+
+class JiraLinkOut(BaseModel):
+    key: str
+    url: str
+    pushed_at: str = ""
+
+
+class StoryOut(BaseModel):
+    id: str
+    title: str
+    as_a: str
+    i_want: str
+    so_that: str
+    acceptance_criteria: list[str]
+    priority: str
+    points: int | None
+    source: str
+    jira: JiraLinkOut | None
+
+
+class EpicOut(BaseModel):
+    id: str
+    title: str
+    description: str
+    scope: str
+    stories: list[StoryOut]
+    jira: JiraLinkOut | None
+
+
+class BacklogRefineOut(BaseModel):
+    status: str
+    scope: str = ""
+    epic_id: str = ""
+    story_id: str = ""
+    instruction: str = ""
+    error: str = ""
+    changed: list[str] = Field(default_factory=list)
+
+
+class BacklogSummaryOut(BaseModel):
+    id: str
+    title: str
+    document_name: str
+    document_chars: int
+    language: str
+    status: str
+    error: str
+    created_by_name: str
+    created_at: datetime
+    updated_at: datetime
+    epic_count: int
+    story_count: int
+    pushed_count: int
+    jira_project_key: str
+
+    @classmethod
+    def of(cls, backlog: Backlog, authors: dict[str, str]) -> BacklogSummaryOut:
+        return cls(**_backlog_summary(backlog, authors))
+
+
+def _backlog_summary(backlog: Backlog, authors: dict[str, str]) -> dict[str, Any]:
+    return {
+        "id": backlog.id,
+        "title": backlog.title,
+        "document_name": backlog.document_name,
+        "document_chars": backlog.document_chars,
+        "language": backlog.language,
+        "status": backlog.status.value,
+        "error": backlog.error,
+        "created_by_name": authors.get(backlog.created_by or "", ""),
+        "created_at": backlog.created_at,
+        "updated_at": backlog.updated_at,
+        "epic_count": len(backlog.epics),
+        "story_count": backlog.story_count,
+        "pushed_count": backlog.pushed_count,
+        "jira_project_key": backlog.jira_project_key,
+    }
+
+
+class BacklogProgressOut(BaseModel):
+    phase: str
+    done: int
+    total: int
+
+
+class BacklogOut(BacklogSummaryOut):
+    version: int
+    epics: list[EpicOut]
+    refine: BacklogRefineOut | None
+    progress: BacklogProgressOut
+    model: str
+    document_truncated: bool
+
+    @classmethod
+    def of_view(cls, view: BacklogView, authors: dict[str, str]) -> BacklogOut:
+        backlog = view.backlog
+        return cls(
+            **_backlog_summary(backlog, authors),
+            version=backlog.version,
+            epics=[EpicOut.model_validate(epic) for epic in backlog.epics],
+            refine=BacklogRefineOut.model_validate(backlog.refine) if backlog.refine else None,
+            progress=BacklogProgressOut(**view.progress.__dict__),
+            model=str(backlog.meta.get("model") or ""),
+            document_truncated=bool(backlog.meta.get("document_truncated")),
+        )
+
+
+class PushErrorOut(BaseModel):
+    id: str
+    title: str
+    message: str
+
+
+class BacklogPushOut(BaseModel):
+    backlog: BacklogOut
+    created: int
+    updated: int
+    unchanged: int
+    errors: list[PushErrorOut]
+
+    @classmethod
+    def of(cls, backlog: Backlog, report: PushReport, authors: dict[str, str]) -> BacklogPushOut:
+        return cls(
+            backlog=BacklogOut.of_view(BacklogView(backlog=backlog), authors),
+            created=report.created,
+            updated=report.updated,
+            unchanged=report.unchanged,
+            errors=[PushErrorOut(**error.__dict__) for error in report.errors],
+        )

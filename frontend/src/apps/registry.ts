@@ -1,11 +1,10 @@
-import { ListTree } from "lucide-react";
-
+import { poApp } from "./po";
 import { qaApp } from "./qa";
 import { specificationsApp } from "./specifications";
 import { appBase, type PortalApp, type UpcomingApp } from "./types";
 
 /** Les applications du portail, dans l'ordre du catalogue. */
-export const APPS: PortalApp[] = [specificationsApp, qaApp];
+export const APPS: PortalApp[] = [specificationsApp, qaApp, poApp];
 
 /** Les applications ouvertes à un compte, dans l'ordre du catalogue. */
 export function appsFor(user: { apps: string[] }): PortalApp[] {
@@ -16,15 +15,7 @@ export function appsFor(user: { apps: string[] }): PortalApp[] {
  * Applications annoncées, pas encore construites. Quand l'une d'elles est prête, sa ligne quitte
  * cette liste et son `PortalApp` rejoint `APPS`.
  */
-export const UPCOMING_APPS: UpcomingApp[] = [
-  {
-    id: "po",
-    name: "Agent PO",
-    description: "Chargez une spécification : l'agent propose les epics et les user stories, vous les ajustez, puis il les envoie dans Jira.",
-    category: "Produit",
-    icon: ListTree,
-  },
-];
+export const UPCOMING_APPS: UpcomingApp[] = [];
 
 /** L'application à laquelle appartient une adresse, s'il y en a une. */
 export function appForPath(pathname: string): PortalApp | undefined {

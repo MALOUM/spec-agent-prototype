@@ -4,7 +4,7 @@ Deux tables : une campagne par spécification chargée (documents, décomptes, e
 les travaux que l'agent y mène ensuite (affinage des exigences, génération des cas de test).
 
 Revision ID: 0003_qa
-Revises: 0002
+Revises: 0003_po
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0003_qa"
-down_revision = "0002"
+down_revision = "0003_po"
 branch_labels = None
 depends_on = None
 

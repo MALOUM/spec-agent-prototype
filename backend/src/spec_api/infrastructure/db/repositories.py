@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from spec_api.domain.po import Backlog, BacklogStatus
 from spec_api.domain.qa import Campaign, Operation, OperationKind, QaDocument
 from spec_api.domain.runs import Regeneration, Run, RunStatus, SourceKind, Step
 from spec_api.domain.templates import Template
 from spec_api.domain.users import Role, Session, User
 
 from .models import (
+    PoBacklogRow,
     QaCampaignRow,
     QaOperationRow,
     RegenerationRow,
@@ -365,6 +368,89 @@ class SqlRegenerationRepository:
                 finished_at=regeneration.finished_at,
             )
         )
+
+
+# -- agent PO ---------------------------------------------------------------------------
+
+
+def _backlog(row: PoBacklogRow) -> Backlog:
+    # Copies : le domaine modifie ces structures, la ligne chargée ne doit pas changer sous lui.
+    return Backlog(
+        id=row.id,
+        title=row.title,
+        document_name=row.document_name,
+        document_chars=row.document_chars,
+        language=row.language,
+        status=BacklogStatus(row.status),
+        workflow_run_id=row.workflow_run_id,
+        error=row.error,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        epics=copy.deepcopy(row.epics or []),
+        version=row.version,
+        refine=copy.deepcopy(row.refine),
+        meta=copy.deepcopy(row.meta or {}),
+        jira_project_key=row.jira_project_key,
+    )
+
+
+def _backlog_values(backlog: Backlog) -> dict[str, object]:
+    return {
+        "title": backlog.title,
+        "status": backlog.status.value,
+        "workflow_run_id": backlog.workflow_run_id,
+        "error": backlog.error,
+        "updated_at": backlog.updated_at,
+        "epics": copy.deepcopy(backlog.epics),
+        "version": backlog.version,
+        "refine": copy.deepcopy(backlog.refine),
+        "meta": copy.deepcopy(backlog.meta),
+        "jira_project_key": backlog.jira_project_key,
+    }
+
+
+class SqlBacklogRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, backlog_id: str) -> Backlog | None:
+        row = await self._session.get(PoBacklogRow, backlog_id, populate_existing=True)
+        return _backlog(row) if row else None
+
+    async def all(self, limit: int) -> list[Backlog]:
+        rows = await self._session.scalars(
+            select(PoBacklogRow)
+            .order_by(PoBacklogRow.created_at.desc(), PoBacklogRow.id.desc())
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        )
+        return [_backlog(row) for row in rows]
+
+    async def add(self, backlog: Backlog) -> None:
+        self._session.add(
+            PoBacklogRow(
+                id=backlog.id,
+                document_name=backlog.document_name,
+                document_chars=backlog.document_chars,
+                language=backlog.language,
+                created_by=backlog.created_by,
+                created_at=backlog.created_at,
+                **_backlog_values(backlog),
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, backlog: Backlog, expected_version: int | None = None) -> bool:
+        """Enregistre le backlog. Avec `expected_version`, seulement si personne ne l'a modifié depuis."""
+        query = update(PoBacklogRow).where(PoBacklogRow.id == backlog.id)
+        if expected_version is not None:
+            query = query.where(PoBacklogRow.version == expected_version)
+        query = query.values(**_backlog_values(backlog)).returning(PoBacklogRow.id)
+        return await self._session.scalar(query) is not None
+
+    async def delete(self, backlog_id: str) -> None:
+        await self._session.execute(delete(PoBacklogRow).where(PoBacklogRow.id == backlog_id))
 
 
 # -- agent QA -------------------------------------------------------------------------

@@ -4,7 +4,6 @@
   -> review -> assemble
 - `write-section` : tâche unitaire, un agent Strands par appel, rejouable seule
 - `regenerate-section` : boucle humaine, réécrit une section avec le retour du relecteur
-- `qa-extract`, `qa-refine`, `qa-generate` : agent QA (exigences, affinage, cas de test)
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from datetime import timedelta
 from hatchet_sdk import Context, Hatchet, NonRetryableError
 from pydantic import BaseModel
 
-from . import chat, failures, live, pipeline, qa, tracing
+from . import chat, failures, live, pipeline, po, qa, tracing
 from .config import load_settings
 from .repo import RepoError
 from .storage import Storage, run_prefix
@@ -276,6 +275,59 @@ def chat_turn(input: ChatInput, ctx: Context) -> dict:
     return {"status": reply["status"], "changed_sections": reply["changed_sections"]}
 
 
+class BacklogInput(BaseModel):
+    backlog_id: str
+    language: str = ""
+    user: str = ""
+
+
+class BacklogRefineInput(BaseModel):
+    backlog_id: str
+    turn_id: str
+    user: str = ""
+
+
+def _po_trace(backlog_id: str, step: str, user: str, trace_key: str):
+    return tracing.task(backlog_id, step, user=user, trace_key=trace_key, trace_name=f"backlog {backlog_id}")
+
+
+@hatchet.task(name="po-backlog", input_validator=BacklogInput, execution_timeout=timedelta(minutes=30), **RETRY)
+def po_backlog(input: BacklogInput, ctx: Context) -> dict:
+    """Agent PO : epics et user stories tirés du document déposé sous `po/<backlog>/`."""
+    settings, storage = _deps()
+    try:
+        with _po_trace(input.backlog_id, "backlog", input.user, f"po:{input.backlog_id}"):
+            result = po.generate(settings, storage, input.backlog_id, input.language)
+            stories = sum(len(epic["stories"]) for epic in result["epics"])
+            tracing.annotate(output={"epics": len(result["epics"]), "stories": stories})
+    except po.BacklogError as exc:
+        # Document vide ou réponse inexploitable deux fois de suite : rejouer ne changera rien.
+        po.record_failure(storage, input.backlog_id, exc)
+        raise NonRetryableError(str(exc)) from exc
+    except Exception as exc:
+        po.record_failure(storage, input.backlog_id, exc)
+        raise
+    ctx.log(f"Backlog {input.backlog_id} : {len(result['epics'])} epics, {stories} stories")
+    return {"epics": len(result["epics"]), "stories": stories}
+
+
+@hatchet.task(name="po-refine", input_validator=BacklogRefineInput, execution_timeout=timedelta(minutes=15), **RETRY)
+def po_refine(input: BacklogRefineInput, ctx: Context) -> dict:
+    """Agent PO : affine un epic ou une story selon la demande déposée par l'API."""
+    settings, storage = _deps()
+    try:
+        with _po_trace(input.backlog_id, "affinage", input.user, f"po:{input.backlog_id}:{input.turn_id}"):
+            result = po.refine(settings, storage, input.backlog_id, input.turn_id)
+    except po.BacklogError as exc:
+        po.record_failure(storage, input.backlog_id, exc, input.turn_id)
+        raise NonRetryableError(str(exc)) from exc
+    except Exception as exc:
+        po.record_failure(storage, input.backlog_id, exc, input.turn_id)
+        raise
+    ctx.log(f"Backlog {input.backlog_id} : affinage {input.turn_id} ({result['scope']})")
+    return {"scope": result["scope"]}
+
+
 # -- Agent QA -------------------------------------------------------------------
 
 
@@ -384,4 +436,4 @@ def qa_generate(input: QaGenerateInput, ctx: Context) -> dict:
     return result
 
 
-WORKFLOWS = [generate_spec, write_section, regenerate_section, chat_turn, qa_extract, qa_refine, qa_generate]
+WORKFLOWS = [generate_spec, write_section, regenerate_section, chat_turn, po_backlog, po_refine, qa_extract, qa_refine, qa_generate]

@@ -16,11 +16,15 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from spec_api.application.auth import AuthContext, AuthUseCases, SessionPolicy
+from spec_api.application.jira import JiraUseCases
+from spec_api.application.po import BacklogUseCases
 from spec_api.application.ports import (
     ActivityFeed,
     ArtifactStore,
+    BacklogRepository,
     Clock,
     HealthProbe,
+    JiraGateway,
     LoginThrottle,
     ModelCatalog,
     PasswordHasher,
@@ -47,6 +51,7 @@ from spec_api.application.templates import TemplateUseCases
 from spec_api.application.users import UserUseCases
 from spec_api.infrastructure.activity import RedisActivityFeed
 from spec_api.infrastructure.db.repositories import (
+    SqlBacklogRepository,
     SqlQaCampaignRepository,
     SqlQaOperationRepository,
     SqlRegenerationRepository,
@@ -57,6 +62,7 @@ from spec_api.infrastructure.db.repositories import (
     SqlUserRepository,
 )
 from spec_api.infrastructure.hatchet import HatchetWorkflowEngine
+from spec_api.infrastructure.jira import JiraCloudClient
 from spec_api.infrastructure.langfuse import LangfuseClient
 from spec_api.infrastructure.probes import (
     LiteLLMCatalog,
@@ -104,6 +110,7 @@ class DatabaseProvider(Provider):
     regenerations = provide(SqlRegenerationRepository, provides=RegenerationRepository, scope=Scope.REQUEST)
     qa_campaigns = provide(SqlQaCampaignRepository, provides=QaCampaignRepository, scope=Scope.REQUEST)
     qa_operations = provide(SqlQaOperationRepository, provides=QaOperationRepository, scope=Scope.REQUEST)
+    backlogs = provide(SqlBacklogRepository, provides=BacklogRepository, scope=Scope.REQUEST)
 
 
 class SecurityProvider(Provider):
@@ -164,6 +171,15 @@ class GatewayProvider(Provider):
             secret_key=settings.langfuse_secret_key,
             public_url=settings.langfuse_public_url,
             project_id=settings.langfuse_project_id,
+        )
+
+    @provide
+    def jira(self, http: httpx.AsyncClient, settings: Settings) -> JiraGateway:
+        return JiraCloudClient(
+            http,
+            base_url=settings.jira_base_url,
+            email=settings.jira_email,
+            api_token=settings.jira_api_token,
         )
 
     @provide
@@ -240,6 +256,8 @@ class UseCaseProvider(Provider):
     qa = provide(QaUseCases)
     prompts = provide(PromptUseCases)
     system = provide(SystemUseCases)
+    jira = provide(JiraUseCases)
+    backlogs = provide(BacklogUseCases)
 
     @provide
     async def auth_context(self, request: Request, auth: AuthUseCases, settings: Settings) -> AuthContext:

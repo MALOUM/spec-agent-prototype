@@ -36,10 +36,10 @@ def test_workflow_contract_matches_the_api_adapter():
     """L'API déclenche les workflows par leur nom, sans importer le worker."""
     source = (BACKEND_SRC / "spec_api" / "infrastructure" / "hatchet.py").read_text(encoding="utf-8")
     workflows = (Path(__file__).resolve().parents[1] / "src" / "spec_agent" / "workflows.py").read_text("utf-8")
-    for name in ("generate-spec", "regenerate-section", "chat-turn"):
+    for name in ("generate-spec", "regenerate-section", "chat-turn", "po-backlog", "po-refine"):
         assert f'"{name}"' in source and f'name="{name}"' in workflows
     for field in ("run_id", "template_key", "repo", "ref", "source_zip_key", "language", "section_id", "feedback",
-                  "turn_id", "message", "author"):
+                  "turn_id", "message", "author", "backlog_id"):
         assert f'"{field}"' in source and f"    {field}: str" in workflows
 
 

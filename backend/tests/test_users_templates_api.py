@@ -143,7 +143,7 @@ async def test_system_status_lists_worker_and_reports_database_outage(app, clien
 
 async def test_access_is_granted_per_application(app, client: Client) -> None:  # type: ignore[no-untyped-def]
     # Un administrateur accède à tout, sans qu'on lui ouvre quoi que ce soit.
-    assert (await client.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications", "qa"]
+    assert (await client.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications", "po", "qa"]
 
     created = await client.post("/api/v1/users", json={**MEMBER, "apps": []})
     assert created.status_code == 201 and created.json()["apps"] == []
@@ -154,12 +154,14 @@ async def test_access_is_granted_per_application(app, client: Client) -> None:  
     for path in ("/api/v1/runs", "/api/v1/templates", "/api/v1/prompts"):
         assert (await member.get(path)).status_code == 403, path
     assert (await member.post("/api/v1/templates/preview", json={"content": "# A"})).status_code == 403
+    assert (await member.get("/api/v1/system/status")).status_code == 403
     assert (await member.get("/api/v1/auth/me")).status_code == 200
 
     # L'administrateur ouvre l'application : l'accès suit aussitôt, sans reconnexion.
     opened = await client.patch(f"/api/v1/users/{created.json()['id']}", json={"apps": ["specifications"]})
     assert opened.status_code == 200 and opened.json()["apps"] == ["specifications"]
     assert (await member.get("/api/v1/runs")).status_code == 200
+    assert (await member.get("/api/v1/system/status")).status_code == 200
     assert (await member.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications"]
 
     # Une autre modification du compte ne touche pas aux accès ; les retirer referme la porte.

@@ -88,9 +88,24 @@ L'application est un **portail** : après la connexion, la page d'accueil est un
 
 **Accès par application.** Un administrateur accède à tout. Un membre n'ouvre que les applications cochées pour lui dans l'écran Comptes ; les autres apparaissent verrouillées dans le catalogue et leurs routes d'API répondent 403. La migration `0002` laisse aux comptes existants l'accès au générateur de spécifications.
 
+### Agent PO : d'une spécification à un backlog Jira
+
+Deuxième application du portail (`/apps/po`). On charge une spécification (Markdown ou texte, un million de caractères au plus), l'agent la découpe en epics puis rédige les user stories de chaque epic : phrase « En tant que… je veux… afin de… », critères d'acceptation, priorité, estimation en points, partie du document d'où vient la story.
+
+- **Modifier.** Tout se corrige à l'écran : titres, critères, ordre, ajout et suppression d'epics et de stories. L'enregistrement est refusé si le backlog a changé entre-temps (numéro de version).
+- **Affiner avec l'agent.** Sur une story, un epic, ou pour demander un nouvel epic : on écrit la demande, l'agent relit le document et rend l'élément modifié. Le backlog est verrouillé pendant qu'il travaille, ce qu'il a touché est encadré ensuite.
+- **Envoyer dans Jira.** Un epic après l'autre : l'epic, puis ses stories rattachées par le champ `parent`. Chaque ticket créé garde sa clé : renvoyer le backlog met à jour ce qui a changé, recrée un ticket supprimé dans Jira et ne duplique rien. Un backlog reste dans un seul projet.
+
+Côté code : `src/spec_agent/po.py` et les workflows `po-backlog` et `po-refine` pour le worker ; `domain/po.py`, `application/po.py` et `routers/po.py` pour l'API (table `po_backlogs`, migration `0003_po`) ; `frontend/src/apps/po/` pour l'écran. Les prompts `po-backlog-epics`, `po-backlog-stories` et `po-backlog-refine` se règlent dans Langfuse comme les autres.
+
+### Connexion Jira (commune aux agents)
+
+Jira Cloud, API REST v3, avec l'adresse e-mail d'un compte et son jeton d'API : `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` dans `.env`, puis redémarrer l'API. Le jeton ne quitte pas l'API. Tous les tickets sont créés au nom de ce compte : un compte de service est préférable. `GET /api/v1/jira/status` dit si la connexion fonctionne, `GET /api/v1/jira/projects` liste les projets visibles ; le port `JiraGateway` et `infrastructure/jira.py` servent à toute application qui écrit dans Jira.
+
+Les types de ticket sont retrouvés par leur niveau dans le projet (epic, ticket standard), pas par leur nom : un site Jira en français fonctionne. Les descriptions sont converties de Markdown vers le format de document Atlassian. L'estimation et la priorité sont écrites dans la description de la story, parce que le champ des story points et les noms des priorités varient d'un site à l'autre.
 ### Agent QA : d'une spécification à la campagne de tests dans Jira (Xray)
 
-Deuxième application du portail (`/apps/qa`, identifiant `qa`). Une campagne part d'un document chargé (Markdown, texte, Word `.docx` ou PDF) et se déroule en deux étapes.
+Troisième application du portail (`/apps/qa`, identifiant `qa`). Une campagne part d'un document chargé (Markdown, texte, Word `.docx` ou PDF) et se déroule en deux étapes.
 
 1. **Extraire les exigences.** L'agent lit la spécification section par section et relève toutes les exigences (`EX-001`, `EX-002`…) : énoncé, type, priorité, critères d'acceptation, section d'origine et citation exacte, que l'API recherche dans le document. Une exigence trop vague est gardée et marquée « non testable en l'état ».
 2. **Générer les cas de test.** L'utilisateur coche une ou deux exigences (cinq au plus par lot) et lance la génération. Pour chaque exigence, l'agent cherche les passages utiles dans tous les documents, dresse la liste des points à couvrir (nominal, alternatif, valeurs limites, erreurs, sécurité, données…), écrit les scénarios Gherkin, puis un contrôle vérifie que chaque point est couvert et que chaque scénario est du Gherkin valide (analyseur officiel `gherkin-official`). Ce qui manque est redemandé une fois à l'agent. Ce que la spécification ne tranche pas est listé en hypothèses, et les scénarios qui en dépendent sont étiquetés `@hypothese`.
@@ -363,6 +378,8 @@ Aucune citation jugée fausse sur Keypost, une sur agent-eval-loop. La couvertur
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Clés du projet Langfuse créé au démarrage | valeurs de développement |
 | `PROMPT_CACHE_STRATEGY` | Stratégie de cache de prompt à forcer. Mettre `anthropic` pour un modèle Claude : derrière la passerelle, le worker ne voit qu'un alias et ne pose aucun point de cache sans ce réglage | (vide) |
 | `LANGFUSE_IMAGE_TAG` | Version des images Langfuse (serveur et worker) | `4` |
+| `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | Site Jira Cloud, compte qui crée les tickets et son jeton d'API (vide : envoi dans Jira désactivé) | (vide) |
+| `JIRA_PROJECT_KEY` | Projet proposé par défaut à l'envoi | (vide) |
 | `LLM_MAX_TOKENS` | Plafond de tokens par réponse | `16000` |
 | `GITHUB_TOKEN` | Token pour les repos privés | (vide) |
 | `SPEC_LANGUAGE` | Langue de rédaction | `français` |
@@ -422,5 +439,6 @@ cd frontend && npm ci && npm run lint && npm test && npm run build      # fronte
 - Agent QA : les PDF sont lus comme du texte (pas d'OCR, tableaux et images perdus) ; l'affinage ne crée pas de nouvelle exigence, il précise celles qui existent ; régénérer une exigence remplace ses cas de test, modifications comprises.
 - Hatchet Lite, RustFS et les secrets par défaut conviennent au développement, pas à la production.
 - Le cache de prompt dure environ 5 minutes : une régénération tardive réécrit le cache.
+- Agent PO : l'envoi dans Jira est testé contre un Jira simulé, pas encore contre un vrai site Jira Cloud ; la génération est testée avec le faux modèle, pas encore avec un vrai. Les documents Word ou PDF ne sont pas lus (Markdown ou texte seulement). Supprimer une story à l'écran ne supprime pas son ticket dans Jira.
 
 Tout remettre à zéro : `docker compose --profile mock down -v`.
