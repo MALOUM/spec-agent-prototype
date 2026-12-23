@@ -154,12 +154,14 @@ async def test_access_is_granted_per_application(app, client: Client) -> None:  
     for path in ("/api/v1/runs", "/api/v1/templates", "/api/v1/prompts"):
         assert (await member.get(path)).status_code == 403, path
     assert (await member.post("/api/v1/templates/preview", json={"content": "# A"})).status_code == 403
+    assert (await member.get("/api/v1/system/status")).status_code == 403
     assert (await member.get("/api/v1/auth/me")).status_code == 200
 
     # L'administrateur ouvre l'application : l'accès suit aussitôt, sans reconnexion.
     opened = await client.patch(f"/api/v1/users/{created.json()['id']}", json={"apps": ["specifications"]})
     assert opened.status_code == 200 and opened.json()["apps"] == ["specifications"]
     assert (await member.get("/api/v1/runs")).status_code == 200
+    assert (await member.get("/api/v1/system/status")).status_code == 200
     assert (await member.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications"]
 
     # Une autre modification du compte ne touche pas aux accès ; les retirer referme la porte.
