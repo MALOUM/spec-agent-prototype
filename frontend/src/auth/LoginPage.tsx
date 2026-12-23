@@ -1,4 +1,4 @@
-import { FileText, Lock, ShieldCheck } from "lucide-react";
+import { LayoutGrid, Lock, ShieldCheck } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
 import { Button, Field, Input, Notice } from "../components/ui";
@@ -40,22 +40,22 @@ export function LoginPage() {
         />
         <div className="relative flex items-center gap-3">
           <div className="grid size-10 place-items-center rounded-xl bg-white/10 ring-1 ring-white/20">
-            <FileText className="size-5" aria-hidden />
+            <LayoutGrid className="size-5" aria-hidden />
           </div>
-          <span className="text-lg font-semibold tracking-tight">Spec Agent</span>
+          <span className="text-lg font-semibold tracking-tight">Portail IA</span>
         </div>
         <div className="relative max-w-lg">
           <h1 className="text-4xl leading-tight font-semibold tracking-tight text-balance">
-            Du dépôt à la spécification technique, citations à l'appui.
+            Vos agents IA, réunis au même endroit.
           </h1>
           <p className="mt-4 text-lg text-white/70">
-            Choisissez un dépôt et un template. L'agent lit le code, rédige chaque section, cite ses sources ligne par
-            ligne et signale ce dont il n'est pas sûr. Vous relisez, vous corrigez, vous régénérez.
+            Un seul compte pour toutes les applications. La première rédige la spécification technique d'un dépôt de
+            code, en citant ses sources ligne par ligne. D'autres agents suivront.
           </p>
           <ul className="mt-8 space-y-3 text-white/80">
             {[
-              "Chaque affirmation renvoie au fichier et aux lignes qui l'étayent",
-              "Relecture automatique, puis relecture humaine section par section",
+              "Un catalogue d'applications, une seule connexion",
+              "Vous relisez et corrigez ce que les agents produisent",
               "Appels au modèle tracés, prompts versionnés",
             ].map((line) => (
               <li key={line} className="flex items-start gap-3">
@@ -72,12 +72,12 @@ export function LoginPage() {
         <div className="w-full max-w-sm animate-rise">
           <div className="mb-8 flex items-center gap-3 lg:hidden">
             <div className="grid size-10 place-items-center rounded-xl bg-accent text-on-accent">
-              <FileText className="size-5" aria-hidden />
+              <LayoutGrid className="size-5" aria-hidden />
             </div>
-            <span className="text-lg font-semibold tracking-tight">Spec Agent</span>
+            <span className="text-lg font-semibold tracking-tight">Portail IA</span>
           </div>
           <h2 className="text-2xl font-semibold tracking-tight">Connexion</h2>
-          <p className="mt-1 text-muted">Accédez à vos spécifications.</p>
+          <p className="mt-1 text-muted">Accédez à vos applications.</p>
 
           <div className="mt-6 space-y-3">
             {reason === "expired" && <Notice tone="warn" title="Votre session a expiré. Reconnectez-vous." />}

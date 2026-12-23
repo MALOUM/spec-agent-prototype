@@ -9,6 +9,8 @@ export interface User {
   role: Role;
   is_active: boolean;
   created_at: string;
+  /** Applications du portail ouvertes à ce compte ; toutes pour un administrateur. */
+  apps: string[];
 }
 
 export interface Session {

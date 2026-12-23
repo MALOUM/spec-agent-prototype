@@ -16,13 +16,14 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
-import { ChatButton, ChatPanel } from "../components/ChatPanel";
-import { LiveActivity, ScopeStream } from "../components/LiveActivity";
-import { Markdown } from "../components/Markdown";
-import { PassageCommenter } from "../components/PassageCommenter";
-import { SourcePanel } from "../components/SourcePanel";
-import { isActive, RunStatusBadge, STEP_LABELS, StepIcon } from "../components/status";
-import { useToast } from "../components/toast";
+import { specPath } from "../paths";
+import { ChatButton, ChatPanel } from "../../../components/ChatPanel";
+import { LiveActivity, ScopeStream } from "../../../components/LiveActivity";
+import { Markdown } from "../../../components/Markdown";
+import { PassageCommenter } from "../../../components/PassageCommenter";
+import { SourcePanel } from "../../../components/SourcePanel";
+import { isActive, RunStatusBadge, STEP_LABELS, StepIcon } from "../../../components/status";
+import { useToast } from "../../../components/toast";
 import {
   Badge,
   Button,
@@ -40,15 +41,15 @@ import {
   Stat,
   Tabs,
   Textarea,
-} from "../components/ui";
-import { useActivity } from "../hooks/useActivity";
-import type { PassageNote } from "../lib/passage";
-import type { ActivityState } from "../lib/activity";
-import { api, ApiError } from "../lib/api";
-import type { Citation } from "../lib/citations";
-import { cn } from "../lib/cn";
-import { formatCompact, formatCost, formatDateTime, formatDuration, formatNumber, formatRelative, plural } from "../lib/format";
-import type { Regeneration, RunDetail, Section } from "../lib/types";
+} from "../../../components/ui";
+import { useActivity } from "../../../hooks/useActivity";
+import type { PassageNote } from "../../../lib/passage";
+import type { ActivityState } from "../../../lib/activity";
+import { api, ApiError } from "../../../lib/api";
+import type { Citation } from "../../../lib/citations";
+import { cn } from "../../../lib/cn";
+import { formatCompact, formatCost, formatDateTime, formatDuration, formatNumber, formatRelative, plural } from "../../../lib/format";
+import type { Regeneration, RunDetail, Section } from "../../../lib/types";
 
 type Tab = "suivi" | "spec" | "rapport";
 
@@ -764,13 +765,13 @@ function RunView({ runId }: { runId: string }) {
     onSuccess: () => {
       toast.success("Run supprimé.");
       void queryClient.invalidateQueries({ queryKey: ["runs"] });
-      void navigate("/");
+      void navigate(specPath());
     },
     onError: (error) => toast.error(error),
   });
 
   const back = (
-    <Link to="/" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
+    <Link to={specPath()} className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
       <ArrowLeft className="size-4" aria-hidden />
       Spécifications
     </Link>

@@ -24,6 +24,7 @@ async def create_user(
         display_name=body.display_name,
         password=body.password,
         role=Role(body.role),
+        apps=body.apps,
     )
     return UserOut.of(user)
 
@@ -39,5 +40,6 @@ async def update_user(
         role=Role(body.role) if body.role else None,
         is_active=body.is_active,
         password=body.password,
+        apps=body.apps,
     )
     return UserOut.of(user)

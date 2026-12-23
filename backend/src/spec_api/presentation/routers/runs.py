@@ -8,16 +8,18 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
-from fastapi import APIRouter, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from spec_api.application.auth import AuthContext
 from spec_api.application.ports import ActivityFeed
 from spec_api.application.runs import RunUseCases
+from spec_api.domain.apps import SPECIFICATIONS
 from spec_api.domain.errors import InvalidInputError
 from spec_api.domain.runs import PassageComment
 from spec_api.infrastructure.observability import CHAT_TURNS, REGENERATIONS, RUNS_CREATED
 from spec_api.infrastructure.settings import Settings
+from spec_api.presentation.access import app_access
 from spec_api.presentation.schemas import (
     ChatIn,
     ChatOut,
@@ -34,7 +36,7 @@ from spec_api.presentation.schemas import (
     UploadOut,
 )
 
-router = APIRouter(tags=["runs"], route_class=DishkaRoute)
+router = APIRouter(tags=["runs"], route_class=DishkaRoute, dependencies=[Depends(app_access(SPECIFICATIONS))])
 
 _FILENAME = re.compile(r"[^\w.\- ]+")
 _CURSOR = re.compile(r"^\d{1,20}(-\d{1,20})?$")

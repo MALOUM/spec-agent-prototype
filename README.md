@@ -64,15 +64,29 @@ navigateur ──► frontend (nginx, :8080) ──/api──► api (FastAPI) �
                                                      └─ prompts, traces ─► Langfuse ◄─ journal ─ LiteLLM ◄── worker
 ```
 
+L'application est un **portail** : après la connexion, la page d'accueil est un catalogue où chaque application a sa carte. Le compte, le thème et la navigation sont communs. Le générateur de spécifications est la première application, à l'adresse `/apps/specifications` ; les anciennes adresses (`/runs/…`, `/templates/…`) y renvoient.
+
 | Écran | Ce qu'on y fait |
 |---|---|
+| Catalogue | Les applications disponibles et celles annoncées, recherche et filtre par catégorie |
 | Spécifications | Liste des runs, état en direct |
 | Nouvelle spécification | Dépôt GitHub ou archive zip, template, langue |
 | Run | Suivi des six étapes, **activité en direct** (le texte de chaque section pendant qu'il s'écrit, les fichiers lus et les recherches de l'agent), lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, **chat avec l'agent orchestrateur** pour affiner la spec, historique avec comparaison, rapport, lien vers les traces |
 | Templates | Création et modification, avec aperçu du découpage en sections pendant la saisie |
 | Prompts | Les sept prompts des agents, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
 | Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
-| Comptes, Mon compte | Création des comptes par un administrateur, rôles, mots de passe |
+| Comptes, Mon compte | Création des comptes par un administrateur, rôles, applications ouvertes à chacun, mots de passe |
+
+### Ajouter une application au portail
+
+1. Créer `frontend/src/apps/<id>/index.tsx` qui exporte un `PortalApp` (voir `frontend/src/apps/types.ts`) : nom, description, icône, menu et routes relatives à `/apps/<id>`.
+2. L'ajouter à `APPS` dans `frontend/src/apps/registry.ts`. La carte du catalogue, le menu latéral et les routes en découlent.
+
+3. Côté API, ajouter son identifiant à `APP_IDS` (`backend/src/spec_api/domain/apps.py`) et poser `dependencies=[Depends(app_access("<id>"))]` sur ses routeurs.
+
+`UPCOMING_APPS`, dans le registre du frontend, liste les applications annoncées : une carte « Bientôt », sans écran.
+
+**Accès par application.** Un administrateur accède à tout. Un membre n'ouvre que les applications cochées pour lui dans l'écran Comptes ; les autres apparaissent verrouillées dans le catalogue et leurs routes d'API répondent 403. La migration `0002` laisse aux comptes existants l'accès au générateur de spécifications.
 
 ### Suivi en direct
 

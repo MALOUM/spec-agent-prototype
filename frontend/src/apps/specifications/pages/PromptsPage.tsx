@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronRight, MessageSquareText } from "lucide-react";
 import { Link } from "react-router";
 
-import { Badge, Card, EmptyState, ErrorNotice, ExternalLink, Notice, PageHeader, Spinner } from "../components/ui";
-import { api, ApiError } from "../lib/api";
-import { formatRelative } from "../lib/format";
+import { specPath } from "../paths";
+import { Badge, Card, EmptyState, ErrorNotice, ExternalLink, Notice, PageHeader, Spinner } from "../../../components/ui";
+import { api, ApiError } from "../../../lib/api";
+import { formatRelative } from "../../../lib/format";
 
 export function PromptsPage() {
   const query = useQuery({ queryKey: ["prompts"], queryFn: api.prompts });
@@ -39,7 +40,7 @@ export function PromptsPage() {
             {query.data.map((prompt) => (
               <li key={prompt.name}>
                 <Link
-                  to={`/prompts/${encodeURIComponent(prompt.name)}`}
+                  to={specPath(`/prompts/${encodeURIComponent(prompt.name)}`)}
                   className="group flex items-center gap-4 px-5 py-4 transition-colors hover:bg-raised/60"
                 >
                   <div className="min-w-0 flex-1">

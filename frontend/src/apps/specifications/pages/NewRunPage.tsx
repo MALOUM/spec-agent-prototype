@@ -3,12 +3,13 @@ import { ArrowLeft, Check, FileArchive, FolderGit2, Sparkles, Upload as UploadIc
 import { type DragEvent, type FormEvent, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 
-import { useToast } from "../components/toast";
-import { Button, Card, CardHeader, ErrorNotice, Field, Input, Notice, PageHeader, Select, Spinner } from "../components/ui";
-import { api, errorMessage } from "../lib/api";
-import { cn } from "../lib/cn";
-import { formatBytes } from "../lib/format";
-import type { Upload } from "../lib/types";
+import { specPath } from "../paths";
+import { useToast } from "../../../components/toast";
+import { Button, Card, CardHeader, ErrorNotice, Field, Input, Notice, PageHeader, Select, Spinner } from "../../../components/ui";
+import { api, errorMessage } from "../../../lib/api";
+import { cn } from "../../../lib/cn";
+import { formatBytes } from "../../../lib/format";
+import type { Upload } from "../../../lib/types";
 
 const LANGUAGES = ["français", "anglais", "espagnol", "allemand", "italien", "portugais"];
 const REPO_PATTERN = /^(https?:\/\/)?(www\.)?(github\.com\/)?[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+(\.git)?\/?$/;
@@ -166,7 +167,7 @@ export function NewRunPage() {
       }),
     onSuccess: (run) => {
       toast.success("Run lancé.");
-      void navigate(`/runs/${run.id}`);
+      void navigate(specPath(`/runs/${run.id}`));
     },
   });
 
@@ -182,7 +183,7 @@ export function NewRunPage() {
     <>
       <PageHeader
         back={
-          <Link to="/" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
+          <Link to={specPath()} className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
             <ArrowLeft className="size-4" aria-hidden />
             Spécifications
           </Link>
@@ -288,7 +289,7 @@ export function NewRunPage() {
             title="2. Template"
             description="Chaque titre de niveau 2 du template devient une section rédigée par un agent."
             action={
-              <Link to="/templates" className="inline-flex min-h-6 items-center text-sm font-medium text-accent hover:underline">
+              <Link to={specPath("/templates")} className="inline-flex min-h-6 items-center text-sm font-medium text-accent hover:underline">
                 Gérer les templates
               </Link>
             }
@@ -359,7 +360,7 @@ export function NewRunPage() {
         {create.isError && <ErrorNotice error={create.error} />}
 
         <div className="flex items-center justify-end gap-3">
-          <Link to="/" className="inline-flex min-h-6 items-center text-sm font-medium text-muted hover:text-ink">
+          <Link to={specPath()} className="inline-flex min-h-6 items-center text-sm font-medium text-muted hover:text-ink">
             Annuler
           </Link>
           <Button

@@ -3,11 +3,12 @@ import { ArrowLeft, Rocket, Undo2 } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Link, useParams } from "react-router";
 
-import { useUser } from "../auth/AuthContext";
-import { useToast } from "../components/toast";
-import { Badge, Button, Card, CardHeader, Dialog, ErrorNotice, ExternalLink, Field, Input, Notice, PageHeader, Select, Spinner, Textarea } from "../components/ui";
-import { api } from "../lib/api";
-import type { Prompt } from "../lib/types";
+import { specPath } from "../paths";
+import { useUser } from "../../../auth/AuthContext";
+import { useToast } from "../../../components/toast";
+import { Badge, Button, Card, CardHeader, Dialog, ErrorNotice, ExternalLink, Field, Input, Notice, PageHeader, Select, Spinner, Textarea } from "../../../components/ui";
+import { api } from "../../../lib/api";
+import type { Prompt } from "../../../lib/types";
 
 function variablesIn(text: string): string[] {
   return [...new Set([...text.matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g)].map((match) => match[1] ?? ""))].filter(Boolean);
@@ -207,7 +208,7 @@ export function PromptPage() {
     <>
       <PageHeader
         back={
-          <Link to="/prompts" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
+          <Link to={specPath("/prompts")} className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
             <ArrowLeft className="size-4" aria-hidden />
             Prompts
           </Link>
