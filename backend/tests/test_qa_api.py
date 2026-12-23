@@ -531,3 +531,14 @@ async def test_xray_graphql_error_and_network_failure() -> None:
     assert not XrayCloudClient(
         httpx.AsyncClient(), base_url="https://x", client_id="", client_secret=""
     ).enabled
+
+
+def test_feature_file_names_keep_the_letters_under_their_accents() -> None:
+    from spec_api.domain.qa import feature_filename
+
+    assert (
+        feature_filename("EX-009", "Rejet des signatures expirées")
+        == "EX-009-rejet-des-signatures-expirees.feature"
+    )
+    assert feature_filename("EX-010", "Où ça ? Début & fin") == "EX-010-ou-ca-debut-fin.feature"
+    assert feature_filename("EX-011", "???") == "EX-011.feature"

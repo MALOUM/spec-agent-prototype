@@ -363,10 +363,11 @@ class QaGenerateInput(BaseModel):
 
 
 def _qa_guard(call):
-    """Un document illisible ou une exigence inconnue ne se répare pas en rejouant la tâche."""
+    """Un document illisible, une exigence inconnue ou une réponse du modèle inexploitable même
+    après découpage ne se réparent pas en rejouant la tâche."""
     try:
         return call()
-    except (qa.DocumentError, KeyError) as exc:
+    except (qa.DocumentError, qa.ModelOutputError, KeyError) as exc:
         raise NonRetryableError(str(exc)) from exc
 
 
@@ -385,7 +386,9 @@ def qa_extract(input: QaExtractInput, ctx: Context) -> dict:
         ),
     ):
         storage.ensure_bucket()
-        summary = _qa_guard(lambda: qa.extract_requirements(settings, storage, input.campaign_id, documents, input.language))
+        summary = _qa_guard(lambda: qa.extract_requirements(
+            settings, storage, input.campaign_id, documents, input.language, attempt=int(getattr(ctx, "retry_count", 0) or 0)
+        ))
         if any(document["role"] == "context" for document in documents):
             summary = _qa_guard(lambda: qa.refine_requirements(settings, storage, input.campaign_id, documents, input.language))
         tracing.annotate(output=summary)

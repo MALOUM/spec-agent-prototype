@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -190,5 +191,7 @@ def check_summary(summary: str) -> str:
 
 
 def feature_filename(requirement_id: str, title: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower().encode("ascii", "ignore").decode()).strip("-")[:60]
+    # « expirées » devient « expirees » : les accents sont retirés, pas les lettres qui les portent.
+    plain = unicodedata.normalize("NFKD", title.lower()).encode("ascii", "ignore").decode()
+    slug = re.sub(r"[^a-z0-9]+", "-", plain).strip("-")[:60]
     return f"{requirement_id}{'-' + slug if slug else ''}.feature"
