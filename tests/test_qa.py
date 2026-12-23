@@ -383,3 +383,82 @@ def test_unknown_requirement_is_refused(campaign):
     qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
     with pytest.raises(KeyError, match="EX-999"):
         qa.generate_tests(settings, storage, "c1", ["EX-999"], "", "")
+
+
+# -- spécification longue : réponses coupées, reprises ---------------------------------
+
+
+def test_long_sections_are_split_at_paragraphs_and_keep_their_identity():
+    paragraphs = [f"Règle {n} : " + "le système vérifie la valeur. " * 20 for n in range(40)]
+    section = qa_docs.DocSection(id="s2", index=2, title="Architecture", text="\n\n".join(paragraphs))
+    small = qa_docs.DocSection(id="s3", index=3, title="Annexe", text="Courte annexe.")
+    groups = qa.group_sections([section, small])
+    assert len(groups) > 2 and all(sum(len(part.text) for part in group) <= qa.EXTRACT_GROUP_CHARS for group in groups)
+    parts = [part for group in groups for part in group if part.id == "s2"]
+    assert {part.title for part in parts} == {"Architecture"}
+    assert "".join(part.text for part in parts).split() == section.text.split()
+    assert all(part.text.lstrip().startswith("Règle") for part in parts)
+    assert qa.split_text("x" * 5000, 2000) == ["x" * 2000, "x" * 2000, "x" * 1000]
+
+
+def _answer(count: int, section: str = "s1") -> str:
+    items = [{"titre": f"T{n}", "enonce": f"Énoncé {section} {n}", "section": section, "extrait": "valeur"} for n in range(count)]
+    return json.dumps({"exigences": items})
+
+
+def test_a_truncated_answer_splits_the_text_instead_of_asking_again(monkeypatch):
+    settings = load_settings()
+    limit = max(settings.llm_max_tokens, 8000)
+    text = "\n\n".join(f"Paragraphe {n} : la valeur est contrôlée. " * 12 for n in range(12))
+    section = qa_docs.DocSection(id="s1", index=1, title="Architecture", text=text)
+    calls: list[int] = []
+
+    def fake(_settings, _model, _system, user, max_tokens, *_):
+        size = len(user)
+        calls.append(size)
+        assert max_tokens == limit
+        if size > 3000:  # réponse coupée par la limite de sortie : JSON incomplet
+            return _answer(3)[:-20], {"inputTokens": 10, "outputTokens": limit}
+        return _answer(2, f"s1-{len(calls)}"), {"inputTokens": 10, "outputTokens": 50}
+
+    monkeypatch.setattr(qa, "_complete", fake)
+    document = {"id": "d1", "filename": "spec.md"}
+    found, usage = qa._extract_group(settings, document, ["Architecture"], [section], "français", {"s1": section})
+    assert len(calls) >= 3 and calls[0] > 3000, "le texte doit être redécoupé, pas redemandé tel quel"
+    assert calls.count(calls[0]) == 1
+    assert len(found) == 2 * (len(calls) - sum(1 for size in calls if size > 3000))
+    assert all(item["source"]["section_id"] == "s1" and item["source"]["quote_found"] for item in found)
+    assert usage["inputTokens"] == 10 * len(calls)
+
+
+def test_an_unreadable_answer_that_cannot_be_split_is_not_retried_forever(monkeypatch):
+    settings = load_settings()
+    section = qa_docs.DocSection(id="s1", index=1, title="Courte", text="Une règle.")
+    calls = []
+    monkeypatch.setattr(qa, "_complete", lambda *a: (calls.append(1), ("pas du JSON", {"outputTokens": 5}))[1])
+    with pytest.raises(qa.ModelOutputError, match="Courte"):
+        qa._extract_group(settings, {"id": "d1", "filename": "spec.md"}, [], [section], "français")
+    assert len(calls) == 2
+
+
+def test_groups_already_read_are_kept_when_the_task_is_replayed(campaign, monkeypatch):
+    settings, storage, documents, _ = campaign
+    documents = documents[:1]
+    real = qa._extract_group
+    calls: list[str] = []
+
+    def flaky(settings, document, outline, group, language, sections=None):
+        calls.append(group[0].title)
+        if group[0].title == "Virements" and calls.count("Virements") == 1:
+            raise RuntimeError("panne passagère")
+        return real(settings, document, outline, group, language, sections)
+
+    monkeypatch.setattr(qa, "_extract_group", flaky)
+    monkeypatch.setattr(qa.group_sections, "__defaults__", (150,))
+    with pytest.raises(RuntimeError, match="panne"):
+        qa.extract_requirements(settings, storage, "c1", documents, "français")
+    first = len(calls)
+    summary = qa.extract_requirements(settings, storage, "c1", documents, "français", attempt=1)
+    assert summary["requirements"] > 0
+    assert len(calls) - first < first, "les groupes déjà lus ne sont pas redemandés"
+    assert calls[first:].count("Virements") >= 1

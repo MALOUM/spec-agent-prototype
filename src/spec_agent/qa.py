@@ -14,6 +14,7 @@ Tout est rangé sur S3 sous `qa/<campagne>/` ; l'API y lit les résultats.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -31,9 +32,12 @@ from .qa_gherkin import GherkinError, ParsedFeature, parse_feature
 from .storage import Storage
 from .tracing import observe
 
-# Sections regroupées par appel d'extraction (caractères) : assez pour le contexte, assez peu
-# pour que le modèle reste exhaustif.
-EXTRACT_GROUP_CHARS = 14_000
+# Texte confié à un appel d'extraction (caractères). Une section dense donne une exigence toutes
+# les 150 à 200 lettres : au-delà de 6 000, la réponse JSON dépasse la limite de sortie et arrive
+# coupée. Les sections plus longues sont découpées aux paragraphes.
+EXTRACT_GROUP_CHARS = 6_000
+# En dessous, un texte dont la réponse est encore coupée n'est plus redécoupé.
+EXTRACT_MIN_CHARS = 1_200
 EXTRACT_WORKERS = 4
 REFINE_BATCH = 5
 REFINE_WORKERS = 4
@@ -126,17 +130,63 @@ def _sections_of(storage: Storage, campaign_id: str, document: dict) -> list[Doc
 # -- étape 1 : exigences -----------------------------------------------------------------
 
 
+class ModelOutputError(RuntimeError):
+    """Réponse du modèle inexploitable après découpage : rejouer la tâche donnerait le même résultat."""
+
+
+def split_text(text: str, limit: int) -> list[str]:
+    """Coupe un texte en morceaux d'au plus `limit` caractères, aux paragraphes puis aux lignes."""
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    current = ""
+    for block in re.split(r"(?<=\n)\s*\n", text):
+        pieces = [block]
+        if len(block) > limit:  # paragraphe géant (tableau, liste) : coupé aux lignes, puis au plus court
+            pieces = []
+            for line in block.splitlines(keepends=True):
+                pieces += [line[i : i + limit] for i in range(0, len(line), limit)]
+        for piece in pieces:
+            if current and len(current) + len(piece) > limit:
+                parts.append(current)
+                current = ""
+            current += piece
+    if current.strip():
+        parts.append(current)
+    return parts
+
+
 def group_sections(sections: list[DocSection], limit: int = EXTRACT_GROUP_CHARS) -> list[list[DocSection]]:
+    """Regroupe les petites sections et découpe les longues : chaque groupe tient dans un appel.
+
+    Les morceaux d'une section longue gardent son identifiant et son titre.
+    """
     groups: list[list[DocSection]] = []
     size = 0
     for section in sections:
-        if groups and size + len(section.text) <= limit:
-            groups[-1].append(section)
-            size += len(section.text)
-        else:
-            groups.append([section])
-            size = len(section.text)
+        for text in split_text(section.text, limit):
+            part = DocSection(id=section.id, index=section.index, title=section.title, text=text)
+            if groups and size + len(text) <= limit:
+                groups[-1].append(part)
+                size += len(text)
+            else:
+                groups.append([part])
+                size = len(text)
     return groups
+
+
+def _halves(group: list[DocSection]) -> list[list[DocSection]]:
+    """Deux moitiés d'un groupe dont la réponse a été coupée ; vide s'il est déjà trop petit."""
+    if len(group) > 1:
+        middle = len(group) // 2
+        return [group[:middle], group[middle:]]
+    section = group[0]
+    if len(section.text) <= EXTRACT_MIN_CHARS:
+        return []
+    parts = split_text(section.text, max(len(section.text) // 2 + 200, EXTRACT_MIN_CHARS))
+    if len(parts) < 2:
+        return []
+    return [[DocSection(id=section.id, index=section.index, title=section.title, text=text)] for text in parts]
 
 
 def _clean(value: object, limit: int) -> str:
@@ -176,33 +226,56 @@ def _squash(text: str) -> str:
     return re.sub(r"[\W_]+", " ", text.lower()).strip()
 
 
-def _extract_group(settings: Settings, document: dict, outline: list[str], group: list[DocSection], language: str) -> tuple[list[dict], dict]:
+def _extract_group(
+    settings: Settings,
+    document: dict,
+    outline: list[str],
+    group: list[DocSection],
+    language: str,
+    sections: dict[str, DocSection] | None = None,
+) -> tuple[list[dict], dict]:
+    """Exigences d'un groupe de sections. Une réponse coupée par la limite de sortie fait redécouper
+    le groupe en deux plutôt que redemander la même chose ; `sections` porte les sections entières,
+    pour retrouver les extraits cités."""
     body = "\n\n".join(f'<section id="{s.id}" titre="{s.title}">\n{s.text}\n</section>' for s in group)
     user = (
         f"Document : {document['filename']}\nPlan du document :\n"
         + "\n".join(f"- {title}" for title in outline)
         + f"\n\nSections à analyser :\n\n{body}"
     )
-    by_id = {section.id: section for section in group}
+    by_id = {section.id: section for section in group} | (sections or {})
+    limit = max(settings.llm_max_tokens, 8000)
     last_error: Exception | None = None
     usage: dict = {}
-    for _ in range(2):  # une réponse illisible est redemandée une fois
+    for _ in range(2):  # une réponse illisible (hors coupure) est redemandée une fois
         text, counts = _complete(
-            settings, settings.llm_model, prompts.render(prompts.QA_EXTRACT, language=language), user, 8000, "extraction des exigences"
+            settings, settings.llm_model, prompts.render(prompts.QA_EXTRACT, language=language), user, limit, "extraction des exigences"
         )
         add_usage(usage, counts)
+        truncated = counts.get("outputTokens", 0) >= limit
         try:
             items = parse_json(text).get("exigences") or []
-        except ValueError as exc:
+        except (ValueError, AttributeError) as exc:
             last_error = exc
+            if truncated:
+                break
             continue
         found = [
             normalized
             for item in items
-            if isinstance(item, dict) and (normalized := _normalize_requirement(item, document, by_id, group[0]))
+            if isinstance(item, dict) and (normalized := _normalize_requirement(item, document, by_id, by_id[group[0].id]))
         ]
         return found, usage
-    raise RuntimeError(f"Le modèle n'a pas renvoyé d'exigences lisibles pour « {group[0].title} » ({last_error}).")
+    halves = _halves(group) if counts.get("outputTokens", 0) >= limit else []
+    if halves:
+        live.status(f"{group[0].title[:80]} : réponse trop longue, texte redécoupé en {len(halves)}", level="warn")
+        found = []
+        for half in halves:
+            items, more = _extract_group(settings, document, outline, half, language, sections)
+            found += items
+            add_usage(usage, more)
+        return found, usage
+    raise ModelOutputError(f"Le modèle n'a pas renvoyé d'exigences lisibles pour « {group[0].title} » ({last_error}).")
 
 
 def number_requirements(found: list[dict]) -> list[dict]:
@@ -222,9 +295,11 @@ def number_requirements(found: list[dict]) -> list[dict]:
 
 @observe(name="extraction des exigences", as_type="agent", capture_input=False, capture_output=False)
 def extract_requirements(
-    settings: Settings, storage: Storage, campaign_id: str, documents: list[dict], language: str
+    settings: Settings, storage: Storage, campaign_id: str, documents: list[dict], language: str, attempt: int = 0
 ) -> dict:
-    """Étape 1 : relève toutes les exigences des documents de rôle « spec »."""
+    """Étape 1 : relève toutes les exigences des documents de rôle « spec ».
+
+    `attempt` : numéro de reprise de la tâche (0 la première fois), affiché dans le suivi."""
     language = language or settings.language
     prefix = prefix_of(campaign_id)
     specs = [document for document in documents if document["role"] == "spec"]
@@ -234,6 +309,8 @@ def extract_requirements(
     found: list[dict] = []
     with runctx.bind(campaign_id, "exigences", prompts=prompts.store(settings).resolve_all()):
         live.emit("scope_start", title="Extraction des exigences")
+        if attempt:
+            live.status(f"Nouvelle tentative ({attempt + 1}) après une erreur : les parties déjà lues sont gardées.", level="warn")
         try:
             ingest_documents(settings, storage, campaign_id, documents)
             for document in specs:
@@ -242,9 +319,24 @@ def extract_requirements(
                 outline = [section.title for section in sections]
                 live.status(f"« {document['filename']} » : {len(sections)} sections à lire")
 
-                def work(group: list[DocSection], document: dict = document, outline: list[str] = outline) -> tuple[list[dict], dict]:
-                    items, counts = _extract_group(settings, document, outline, group, language)
-                    titles = ", ".join(section.title for section in group)[:120]
+                whole = {section.id: section for section in sections}
+
+                def work(
+                    group: list[DocSection],
+                    document: dict = document,
+                    outline: list[str] = outline,
+                    whole: dict[str, DocSection] = whole,
+                ) -> tuple[list[dict], dict]:
+                    titles = ", ".join(dict.fromkeys(section.title for section in group))[:120]
+                    # Un groupe déjà lu (tentative précédente de la tâche) n'est pas redemandé au modèle.
+                    digest = hashlib.sha256("\x00".join([language, *(s.id + s.text for s in group)]).encode()).hexdigest()[:20]
+                    key = f"{prefix}/extract/{document['id']}-{digest}.json"
+                    saved = storage.get_json(key) if storage.exists(key) else None
+                    if isinstance(saved, dict) and isinstance(saved.get("items"), list):
+                        live.status(f"{titles} : {len(saved['items'])} exigence(s), déjà lues")
+                        return saved["items"], {}
+                    items, counts = _extract_group(settings, document, outline, group, language, whole)
+                    storage.put_json(key, {"items": items})
                     live.status(f"{titles} : {len(items)} exigence(s)")
                     return items, counts
 
