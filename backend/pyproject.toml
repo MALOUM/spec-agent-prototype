@@ -21,6 +21,8 @@ dependencies = [
     "python-multipart>=0.0.18",
     # Fil d'activité en direct des runs (flux Redis écrit par le worker).
     "redis>=5",
+    # Agent QA : analyseur Gherkin officiel, pour valider un scénario modifié à la main.
+    "gherkin-official>=29,<40",
     # Tracing OpenTelemetry (actif si OTEL_EXPORTER_OTLP_ENDPOINT est défini).
     "opentelemetry-sdk>=1.30",
     "opentelemetry-exporter-otlp-proto-http>=1.30",
@@ -67,6 +69,6 @@ packages = ["spec_api"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["boto3.*", "botocore.*", "hatchet_sdk.*", "argon2.*"]
+module = ["boto3.*", "botocore.*", "hatchet_sdk.*", "argon2.*", "gherkin.*"]
 ignore_missing_imports = true
 follow_imports = "skip"

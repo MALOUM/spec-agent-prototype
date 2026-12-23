@@ -143,7 +143,7 @@ async def test_system_status_lists_worker_and_reports_database_outage(app, clien
 
 async def test_access_is_granted_per_application(app, client: Client) -> None:  # type: ignore[no-untyped-def]
     # Un administrateur accède à tout, sans qu'on lui ouvre quoi que ce soit.
-    assert (await client.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications", "po"]
+    assert (await client.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications", "po", "qa"]
 
     created = await client.post("/api/v1/users", json={**MEMBER, "apps": []})
     assert created.status_code == 201 and created.json()["apps"] == []

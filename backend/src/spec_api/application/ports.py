@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from spec_api.domain.jira import IssueDraft, IssueRef, JiraAccount, JiraIssueType, JiraProject
 from spec_api.domain.po import Backlog
 from spec_api.domain.prompts import PromptSummary, PromptVersion
+from spec_api.domain.qa import Campaign, Operation
 from spec_api.domain.runs import Regeneration, Run, RunStatus
 from spec_api.domain.templates import Template
 from spec_api.domain.users import Session, User
@@ -66,6 +67,22 @@ class RegenerationRepository(Protocol):
     async def list_for_run(self, run_id: str) -> list[Regeneration]: ...
     async def add(self, regeneration: Regeneration) -> None: ...
     async def update(self, regeneration: Regeneration) -> None: ...
+
+
+class QaCampaignRepository(Protocol):
+    async def get(self, campaign_id: str) -> Campaign | None: ...
+    async def page(self, *, limit: int, offset: int) -> list[Campaign]: ...
+    async def count(self) -> int: ...
+    async def list_active(self, limit: int) -> list[Campaign]: ...
+    async def add(self, campaign: Campaign) -> None: ...
+    async def update(self, campaign: Campaign) -> None: ...
+    async def delete(self, campaign_id: str) -> None: ...
+
+
+class QaOperationRepository(Protocol):
+    async def list_for_campaign(self, campaign_id: str) -> list[Operation]: ...
+    async def add(self, operation: Operation) -> None: ...
+    async def update(self, operation: Operation) -> None: ...
 
 
 class BacklogRepository(Protocol):
@@ -152,6 +169,28 @@ class WorkflowEngine(Protocol):
         message: str,
         author: str,
         comments: list[dict[str, str]],
+        user: str,
+    ) -> str: ...
+    async def start_qa_extract(
+        self, *, campaign_id: str, documents: list[dict[str, str]], language: str, user: str
+    ) -> str: ...
+    async def start_qa_refine(
+        self,
+        *,
+        campaign_id: str,
+        operation_id: str,
+        documents: list[dict[str, str]],
+        language: str,
+        user: str,
+    ) -> str: ...
+    async def start_qa_generate(
+        self,
+        *,
+        campaign_id: str,
+        operation_id: str,
+        requirement_ids: list[str],
+        language: str,
+        instructions: str,
         user: str,
     ) -> str: ...
     async def start_backlog(self, *, backlog_id: str, language: str, user: str) -> str: ...
@@ -276,6 +315,39 @@ class HealthProbe(Protocol):
 
 class ModelCatalog(Protocol):
     async def list_models(self) -> list[str]: ...
+
+
+# -- Xray (Jira) ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class XrayIssue:
+    """Un ticket créé ou mis à jour par Xray : identifiant interne Jira et clé lisible."""
+
+    id: str
+    key: str
+
+
+class XrayGateway(Protocol):
+    """Xray Cloud : import des scénarios Gherkin comme tests, plan de test, exécution de test."""
+
+    @property
+    def enabled(self) -> bool: ...
+    def browse_url(self, key: str) -> str:
+        """Adresse du ticket dans Jira, vide si l'adresse de Jira n'est pas configurée."""
+        ...
+
+    async def check(self) -> None:
+        """Vérifie les identifiants. Lève UpstreamError avec une raison lisible."""
+        ...
+
+    async def import_features(self, project_key: str, files: dict[str, str]) -> list[XrayIssue]: ...
+    async def create_test_plan(self, project_key: str, summary: str, test_ids: list[str]) -> XrayIssue: ...
+    async def add_tests_to_plan(self, plan_id: str, test_ids: list[str]) -> None: ...
+    async def create_test_execution(
+        self, project_key: str, summary: str, test_ids: list[str]
+    ) -> XrayIssue: ...
+    async def add_executions_to_plan(self, plan_id: str, execution_ids: list[str]) -> None: ...
 
 
 # -- Jira ------------------------------------------------------------------------------

@@ -19,6 +19,11 @@ model_list:
       model: os.environ/UPSTREAM_MODEL_REVIEWER
       api_key: os.environ/UPSTREAM_API_KEY
       api_base: os.environ/UPSTREAM_API_BASE
+  - model_name: spec-embedder # Agent QA : vecteurs de la recherche dans les documents (facultatif)
+    litellm_params:
+      model: os.environ/UPSTREAM_MODEL_EMBEDDER
+      api_key: os.environ/UPSTREAM_EMBEDDER_API_KEY
+      api_base: os.environ/UPSTREAM_EMBEDDER_API_BASE
 
 litellm_settings:
   # Les appels sont tracés dans Langfuse par le worker (src/spec_agent/llmtrace.py), qui connaît le

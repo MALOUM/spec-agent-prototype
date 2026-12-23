@@ -1,4 +1,4 @@
-"""Parcours complet contre une pile démarrée : connexion, dépôt d'un zip, run, relecture, prompts.
+"""Parcours complet contre une pile démarrée : connexion, dépôt d'un zip, run, relecture, prompts, agent QA.
 
     python scripts/smoke.py http://localhost:8080 admin@example.com '<mot de passe>'
 
@@ -26,6 +26,92 @@ def repo_zip() -> bytes:
         for path in [backend / "pyproject.toml", *sorted((backend / "src").rglob("*.py"))]:
             archive.write(path, f"spec-api-main/{path.relative_to(backend)}")
     return buffer.getvalue()
+
+
+QA_SPEC = """# Portail client
+
+## Connexion
+
+L'utilisateur se connecte avec son adresse électronique et son mot de passe. Après 5 échecs en
+15 minutes, le compte est bloqué pendant 15 minutes.
+
+## Virements
+
+Un virement est plafonné à 3 000 euros par jour. Au-delà, la demande est refusée avec le message
+« Plafond dépassé ».
+"""
+
+QA_CONTEXT = """# Politique de sécurité
+
+## Plafonds
+
+Le plafond de virement des comptes professionnels est de 10 000 euros par jour.
+"""
+
+
+def agent_qa(call) -> None:
+    """Agent QA : exigences extraites puis affinées, cas de test de deux exigences, export, envoi Xray."""
+
+    def upload(name: str, text: str) -> dict:
+        return call("PUT", "/qa/uploads/document", 201, params={"filename": name}, content=text.encode()).json()
+
+    def wait(campaign_id: str, what: str) -> dict:
+        deadline = time.monotonic() + 300
+        while True:
+            detail = call("GET", f"/qa/campaigns/{campaign_id}").json()
+            running = [o for o in detail["operations"] if o["status"] in ("queued", "running")]
+            if detail["status"] not in ("queued", "running") and not running:
+                break
+            if time.monotonic() > deadline:
+                sys.exit(f"ÉCHEC : agent QA, {what} pas terminé en 5 minutes")
+            time.sleep(2)
+        failed = [o for o in detail["operations"][:1] if o["status"] != "completed"]
+        if detail["status"] != "completed" or failed:
+            sys.exit(f"ÉCHEC : agent QA, {what} : {detail['status']} {detail['error']} {[o['error'] for o in failed]}")
+        return detail
+
+    campaign = call(
+        "POST", "/qa/campaigns", 201,
+        json={"name": "Parcours QA", "spec": upload("portail.md", QA_SPEC), "context": [upload("securite.md", QA_CONTEXT)]},
+    ).json()
+    detail = wait(campaign["id"], "extraction des exigences")
+    requirements = call("GET", f"/qa/campaigns/{campaign['id']}/requirements").json()
+    refined = [r["id"] for r in requirements if r["refined"]]
+    print(f"agent QA : {len(requirements)} exigences, {len(refined)} affinée(s), résumé {detail['summary']}")
+    assert requirements and refined, "aucune exigence extraite ou affinée"
+    if detail["summary"].get("search_mode") != "hybride":
+        sys.exit(f"ÉCHEC : recherche {detail['summary'].get('search_mode')} au lieu de hybride (embeddings injoignables ?)")
+
+    chosen = [r["id"] for r in requirements[:2]]
+    call("POST", f"/qa/campaigns/{campaign['id']}/generate", 202, json={"requirement_ids": chosen, "instructions": ""})
+    detail = wait(campaign["id"], "génération des cas de test")
+    tests = call("GET", f"/qa/campaigns/{campaign['id']}/tests").json()
+    assert [t["requirement_id"] for t in tests] == chosen, "cas de test absents"
+    for item in tests:
+        coverage = item["coverage"]
+        assert coverage["covered"] == coverage["total"] > 0 and item["passages"], f"couverture incomplète : {coverage}"
+        assert not any(s["problems"] for s in item["scenarios"]), "scénario Gherkin invalide"
+    print(f"agent QA : {detail['scenarios']} cas de test pour {chosen}, couverture complète")
+
+    first = tests[0]["scenarios"][0]
+    path = f"/qa/campaigns/{campaign['id']}/tests/{chosen[0]}/scenarios/{first['id']}"
+    edited = call("PATCH", path, json={"gherkin": first["gherkin"].replace("Scenario: ", "Scenario: Relu, ")}).json()
+    assert edited["scenarios"][0]["edited"] and edited["scenarios"][0]["name"].startswith("Relu, ")
+    call("PATCH", path, 422, json={"gherkin": "Scenario: sans étape"})
+
+    archive = zipfile.ZipFile(io.BytesIO(call("GET", f"/qa/campaigns/{campaign['id']}/export").content))
+    assert len(archive.namelist()) == 2 and any("Relu, " in archive.read(n).decode() for n in archive.namelist())
+
+    xray = call("GET", "/qa/xray").json()
+    if not xray["configured"]:
+        print("agent QA : Xray non configuré, envoi non testé")
+        return
+    record = call(
+        "POST", f"/qa/campaigns/{campaign['id']}/push",
+        json={"project_key": "QA", "plan_summary": "Parcours QA", "create_execution": True},
+    ).json()
+    assert len(record["tests"]) == detail["scenarios"] and record["plan"] and record["execution"], record
+    print(f"agent QA : {len(record['tests'])} tests envoyés, plan {record['plan']['key']}, exécution {record['execution']['key']}")
 
 
 def main() -> int:
@@ -114,6 +200,8 @@ def main() -> int:
         print(f"traces Langfuse du run : {traces['traces']} (coût {traces['total_cost_usd']} $) {traces.get('url', '')}")
         if not traces["traces"]:
             sys.exit("ÉCHEC : aucune trace du run dans Langfuse")
+
+        agent_qa(call)
         agent_po(call, time.monotonic() + 300)
     print("OK")
     return 0

@@ -16,6 +16,12 @@ dependencies = [
     "redis>=5",
     # Versions 0.x : les grammaires sont dans le paquet, aucun téléchargement à l'exécution.
     "tree-sitter-language-pack>=0.13,<1",
+    # Agent QA : analyseur Gherkin officiel (celui de Cucumber), lecture des .docx et des PDF,
+    # calcul vectoriel de la recherche dans les documents.
+    "gherkin-official>=29,<40",
+    "python-docx>=1.1",
+    "pypdf>=5",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]

@@ -25,6 +25,8 @@ from spec_api.application.ports import (
     WorkflowEngine,
     WorkflowState,
     WorkflowTask,
+    XrayGateway,
+    XrayIssue,
 )
 from spec_api.domain.errors import NotFoundError, UpstreamError
 from spec_api.domain.jira import (
@@ -107,6 +109,15 @@ class FakeEngine:
 
     async def start_chat(self, **payload: Any) -> str:
         return self._start("chat", payload)
+
+    async def start_qa_extract(self, **payload: Any) -> str:
+        return self._start("qa-extract", payload)
+
+    async def start_qa_refine(self, **payload: Any) -> str:
+        return self._start("qa-refine", payload)
+
+    async def start_qa_generate(self, **payload: Any) -> str:
+        return self._start("qa-generate", payload)
 
     async def start_backlog(self, **payload: Any) -> str:
         return self._start("backlog", payload)
@@ -240,6 +251,51 @@ class FakeActivityFeed:
         self.events.pop(run_id, None)
 
 
+class FakeXray:
+    """Xray en mémoire : chaque scénario importé devient un test, numéroté dans le projet."""
+
+    def __init__(self) -> None:
+        self.enabled = True
+        self.imports: list[tuple[str, dict[str, str]]] = []
+        self.plans: dict[str, dict[str, Any]] = {}
+        self.executions: dict[str, dict[str, Any]] = {}
+        self.fail_plan = False
+        self._next = 100
+
+    def browse_url(self, key: str) -> str:
+        return f"https://jira.test/browse/{key}" if key else "https://jira.test"
+
+    async def check(self) -> None:
+        return None
+
+    def _issue(self, project_key: str) -> XrayIssue:
+        self._next += 1
+        return XrayIssue(id=str(10_000 + self._next), key=f"{project_key}-{self._next}")
+
+    async def import_features(self, project_key: str, files: dict[str, str]) -> list[XrayIssue]:
+        self.imports.append((project_key, files))
+        count = sum(text.count("Scenario") for text in files.values())
+        return [self._issue(project_key) for _ in range(count)]
+
+    async def create_test_plan(self, project_key: str, summary: str, test_ids: list[str]) -> XrayIssue:
+        if self.fail_plan:
+            raise UpstreamError("Xray a refusé la requête : type de ticket Test Plan absent du projet.")
+        issue = self._issue(project_key)
+        self.plans[issue.id] = {"summary": summary, "tests": list(test_ids), "executions": []}
+        return issue
+
+    async def add_tests_to_plan(self, plan_id: str, test_ids: list[str]) -> None:
+        self.plans[plan_id]["tests"] += test_ids
+
+    async def create_test_execution(self, project_key: str, summary: str, test_ids: list[str]) -> XrayIssue:
+        issue = self._issue(project_key)
+        self.executions[issue.id] = {"summary": summary, "tests": list(test_ids)}
+        return issue
+
+    async def add_executions_to_plan(self, plan_id: str, execution_ids: list[str]) -> None:
+        self.plans[plan_id]["executions"] += execution_ids
+
+
 class FakeJira:
     """Jira en mémoire : garde les tickets créés, dans l'ordre, avec leur parent."""
 
@@ -297,6 +353,7 @@ class FakeJira:
 
 class Fakes:
     def __init__(self) -> None:
+        self.xray = FakeXray()
         self.activity = FakeActivityFeed()
         self.store = InMemoryStore()
         self.engine = FakeEngine()
@@ -342,6 +399,10 @@ class FakeGatewayProvider(Provider):
     @provide
     def models(self) -> ModelCatalog:
         return FakeCatalog()
+
+    @provide
+    def xray(self) -> XrayGateway:
+        return self._fakes.xray
 
     @provide
     def probes(self) -> Sequence[HealthProbe]:

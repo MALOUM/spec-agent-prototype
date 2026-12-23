@@ -11,10 +11,12 @@ from .errors import InvalidInputError
 
 SPECIFICATIONS = "specifications"
 PO = "po"
+QA = "qa"
 
 APP_IDS: tuple[str, ...] = (
     SPECIFICATIONS,
     PO,
+    QA,
 )
 
 

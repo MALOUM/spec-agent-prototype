@@ -7,11 +7,13 @@ valeur : seul le câblage (outils, citations, Mermaid, assemblage) est exercé.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import time
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Débit du texte simulé : quelques mots toutes les quelques dizaines de millisecondes.
@@ -60,6 +62,111 @@ def decide_chat(messages: list[dict], system_text: str, tool_results: list[str])
     return {"text": "\n".join(lines)}
 
 
+def decide_qa(messages: list[dict], system_text: str, user_text: str) -> dict | None:
+    """Agent QA : exigences, affinage, recherche, points à couvrir et cas de test simulés."""
+    last_user = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    head = system_text.lstrip()
+    if head.startswith("Tu es analyste de test. Tu relèves"):
+        items = []
+        for section_id, title, body in re.findall(r'<section id="([^"]+)" titre="([^"]*)">\n(.*?)\n</section>', user_text, re.DOTALL):
+            words = re.sub(r"[#*`|>]", " ", body).split()
+            quote = " ".join(words[:8])
+            for number, kind in enumerate(("fonctionnelle", "regle_metier"), 1):
+                items.append(
+                    {
+                        "titre": f"{title[:40]} ({number})",
+                        "enonce": f"Le système applique la règle simulée {number} de la section « {title} ».",
+                        "type": kind,
+                        "priorite": "haute" if number == 1 else "moyenne",
+                        "criteres": ["Critère simulé."] if number == 1 else [],
+                        "section": section_id,
+                        "extrait": quote,
+                        "testable": True,
+                        "note": "",
+                    }
+                )
+        return {"text": json.dumps({"exigences": items})}
+    if head.startswith("Tu es analyste de test. Tu affines"):
+        ids = re.findall(r'<exigence id="([^"]+)">', user_text)
+        decisions = [
+            {
+                "id": rid,
+                "decision": "affinee" if position == 0 else "inchangee",
+                "enonce": f"Le système applique la règle simulée, précisée par le contexte ({rid}).",
+                "criteres": ["Critère précisé par le document de contexte."],
+                "note": "Précision simulée tirée du document de contexte.",
+                "passages": ["P1"],
+            }
+            for position, rid in enumerate(ids)
+        ]
+        return {"text": json.dumps({"exigences": decisions})}
+    if head.startswith("Tu prépares une recherche documentaire"):
+        try:
+            title = json.loads(user_text).get("titre", "exigence")
+        except ValueError:
+            title = "exigence"
+        return {"text": json.dumps({"requetes": [f"règles {title}", f"erreurs et refus {title}"]})}
+    if head.startswith("Tu tries des passages"):
+        numbers = re.findall(r'<passage n="(\d+)"', user_text)
+        return {"text": json.dumps({"passages": [{"n": int(n), "note": 3 if int(n) < 4 else 1} for n in numbers]})}
+    if head.startswith("Tu es ingénieur de test senior. Avant d'écrire"):
+        points = [
+            {"id": "C1", "type": "nominal", "description": "Cas nominal simulé : la règle s'applique.", "passages": ["P1"]},
+            {"id": "C2", "type": "limite", "description": "Valeur limite simulée : juste au seuil.", "passages": ["P1"]},
+            {"id": "C3", "type": "erreur", "description": "Cas d'erreur simulé : la demande est refusée.", "passages": []},
+        ]
+        return {"text": json.dumps({"points": points, "hypotheses": ["Le seuil exact n'est pas précisé (simulé)."]})}
+    if head.startswith("Tu es ingénieur de test senior. Tu écris en Gherkin"):
+        feature = re.search(r"^Commence par : (Feature: .+)$", user_text, re.MULTILINE)
+        header = feature.group(1) if feature else "Feature: Exigence simulée"
+        label = header.split(":", 1)[1].strip()
+        if last_user.startswith("Ta réponse a été contrôlée"):
+            # Second passage : le point laissé de côté est couvert.
+            body = [
+                "  @C3 @erreur @hypothese",
+                f"  Scenario: Refus simulé pour {label}",
+                "    Given une demande invalide",
+                "    When l'utilisateur la soumet",
+                '    Then le message "Demande refusée" est affiché',
+            ]
+        else:
+            body = [
+                "  @C1 @P1 @nominal",
+                f"  Scenario: Cas nominal simulé pour {label}",
+                "    Given un utilisateur connecté",
+                "    When il applique la règle simulée",
+                "    Then le résultat attendu est affiché",
+                "",
+                "  @C2 @P1 @limite",
+                f"  Scenario Outline: Valeur limite simulée pour {label}",
+                "    Given une valeur de <valeur>",
+                "    When l'utilisateur la soumet",
+                '    Then la réponse est "<reponse>"',
+                "",
+                "    Examples:",
+                "      | valeur | reponse  |",
+                "      | 11     | refusée  |",
+                "      | 12     | acceptée |",
+            ]
+        return {"text": "\n".join([header, "", *body]) + "\n"}
+    return None
+
+
+def embed(text: str, size: int = 64) -> list[float]:
+    """Vecteur déterministe : un sac de mots haché, suffisant pour exercer la recherche hybride."""
+    vector = [0.0] * size
+    for word in re.findall(r"\w+", text.lower()):
+        vector[hash_word(word) % size] += 1.0
+    return vector
+
+
+def hash_word(word: str) -> int:
+    value = 0
+    for char in word:
+        value = (value * 31 + ord(char)) % 1_000_003
+    return value
+
+
 def decide_po(system_text: str, user_text: str) -> dict:
     """Agent PO : epics tirés des titres du document, deux stories par epic, affinage visible."""
     story = {
@@ -101,6 +208,9 @@ def decide(messages: list[dict]) -> dict:
     user_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "user")
 
     system_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
+    qa = decide_qa(messages, system_text, user_text)
+    if qa is not None:
+        return qa
     if system_text.lstrip().startswith("Tu es un Product Owner"):
         return decide_po(system_text, user_text)
     # Appels simples (sans outils) de l'indexation et de la relecture : JSON minimal mais valide.
@@ -158,6 +268,11 @@ def decide(messages: list[dict]) -> dict:
     return {"text": "\n".join(lines)}
 
 
+# Faux Xray : tests créés par titre de scénario (un second import met à jour, il ne duplique pas).
+XRAY_TESTS: dict[str, int] = {}
+XRAY_ISSUES = [0]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -169,7 +284,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length)
+        if "/xray/api/v2/" in self.path:
+            self._xray(raw)
+            return
+        body = json.loads(raw or b"{}")
+        if self.path.rstrip("/").endswith("/embeddings"):
+            texts = body.get("input") or []
+            texts = [texts] if isinstance(texts, str) else texts
+            data = [{"object": "embedding", "index": i, "embedding": embed(str(t))} for i, t in enumerate(texts)]
+            self._json(200, {"object": "list", "data": data, "model": body.get("model", "mock"),
+                             "usage": {"prompt_tokens": len(texts), "total_tokens": len(texts)}})
+            return
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._json(404, {"error": {"message": f"chemin inconnu : {self.path}"}})
             return
@@ -233,7 +359,52 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
-    def _json(self, status: int, obj: dict) -> None:
+    def _xray(self, raw: bytes) -> None:
+        """Faux Xray Cloud (profil `mock`) : authentification, import de scénarios, plan et exécution."""
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path.endswith("/authenticate"):
+            ok = json.loads(raw or b"{}").get("client_id") == "mock"
+            self._json(200 if ok else 401, "jeton-simule" if ok else {"error": "Authentication failed."})
+            return
+        if self.headers.get("Authorization") != "Bearer jeton-simule":
+            self._json(401, {"error": "Invalid JWT"})
+            return
+        if path.endswith("/import/feature"):
+            project = re.search(r"projectKey=([A-Za-z0-9_]+)", self.path)
+            start = raw.find(b"PK\x03\x04")
+            end = raw.rfind(b"\r\n--")
+            names: list[str] = []
+            with zipfile.ZipFile(io.BytesIO(raw[start:end])) as archive:
+                for name in archive.namelist():
+                    names += re.findall(r"^\s*Scenario(?: Outline)?: (.+)$", archive.read(name).decode(), re.MULTILINE)
+            tests = []
+            for name in names:
+                number = XRAY_TESTS.setdefault(name, len(XRAY_TESTS) + 1)
+                key = f"{project.group(1) if project else 'QA'}-{number}"
+                tests.append({"id": str(10000 + number), "key": key, "self": f"https://jira.example.test/rest/api/2/issue/{10000 + number}"})
+            self._json(200, {"errors": [], "updatedOrCreatedTests": tests, "updatedOrCreatedPreconditions": []})
+            return
+        if path.endswith("/graphql"):
+            body = json.loads(raw or b"{}")
+            query, variables = body.get("query", ""), body.get("variables") or {}
+            XRAY_ISSUES[0] += 1
+            issue = {"issueId": str(20000 + XRAY_ISSUES[0]), "jira": {"key": f"QA-{900 + XRAY_ISSUES[0]}"}}
+            if "createTestPlan" in query:
+                data = {"createTestPlan": {"testPlan": issue, "warnings": []}}
+            elif "createTestExecution" in query:
+                data = {"createTestExecution": {"testExecution": issue, "warnings": []}}
+            elif "addTestsToTestPlan" in query:
+                data = {"addTestsToTestPlan": {"addedTests": variables.get("testIssueIds") or [], "warning": None}}
+            elif "addTestExecutionsToTestPlan" in query:
+                data = {"addTestExecutionsToTestPlan": {"addedTestExecutions": variables.get("testExecIssueIds") or [], "warning": None}}
+            else:
+                self._json(200, {"errors": [{"message": "mutation inconnue du faux Xray"}]})
+                return
+            self._json(200, {"data": data})
+            return
+        self._json(404, {"error": f"chemin inconnu : {self.path}"})
+
+    def _json(self, status: int, obj: dict | str) -> None:
         data = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")

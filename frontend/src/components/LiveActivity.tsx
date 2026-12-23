@@ -161,10 +161,15 @@ export function LiveActivity({
   activity,
   sections,
   active,
+  finishedTitle = "Déroulé du run",
+  finishedDescription = "Ce que l'agent a écrit et consulté pendant ce run.",
 }: {
   activity: ActivityState;
   sections: { id: string; title: string }[];
   active: boolean;
+  /** Titre et phrase affichés une fois le travail terminé (autres applications du portail). */
+  finishedTitle?: string;
+  finishedDescription?: string;
 }) {
   const [picked, setPicked] = useState<string | null>(null);
   const pane = useRef<HTMLDivElement>(null);
@@ -208,7 +213,7 @@ export function LiveActivity({
   if (entries.every((entry) => !entry.scope) && !active) return null;
 
   const runningCount = entries.filter((entry) => entry.scope?.state === "running").length;
-  let description: ReactNode = "Ce que l'agent a écrit et consulté pendant ce run.";
+  let description: ReactNode = finishedDescription;
   if (active) {
     description =
       runningCount > 1
@@ -220,7 +225,7 @@ export function LiveActivity({
     <Card className="overflow-hidden">
       <CardHeader
         icon={<Radio className={cn("size-5", active && "text-accent")} aria-hidden />}
-        title={active ? "En direct" : "Déroulé du run"}
+        title={active ? "En direct" : finishedTitle}
         description={description}
         action={
           picked && active ? (

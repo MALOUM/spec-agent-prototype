@@ -9,11 +9,21 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spec_api.domain.po import Backlog, BacklogStatus
+from spec_api.domain.qa import Campaign, Operation, OperationKind, QaDocument
 from spec_api.domain.runs import Regeneration, Run, RunStatus, SourceKind, Step
 from spec_api.domain.templates import Template
 from spec_api.domain.users import Role, Session, User
 
-from .models import PoBacklogRow, RegenerationRow, RunRow, SessionRow, TemplateRow, UserRow
+from .models import (
+    PoBacklogRow,
+    QaCampaignRow,
+    QaOperationRow,
+    RegenerationRow,
+    RunRow,
+    SessionRow,
+    TemplateRow,
+    UserRow,
+)
 
 
 class SqlUnitOfWork:
@@ -441,3 +451,142 @@ class SqlBacklogRepository:
 
     async def delete(self, backlog_id: str) -> None:
         await self._session.execute(delete(PoBacklogRow).where(PoBacklogRow.id == backlog_id))
+
+
+# -- agent QA -------------------------------------------------------------------------
+
+
+def _campaign(row: QaCampaignRow) -> Campaign:
+    return Campaign(
+        id=row.id,
+        name=row.name,
+        language=row.language,
+        status=RunStatus(row.status),
+        workflow_run_id=row.workflow_run_id,
+        error=row.error,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+        documents=[QaDocument.from_dict(item) for item in row.documents or []],
+        summary=row.summary,
+        pushes=list(row.pushes or []),
+    )
+
+
+def _campaign_values(campaign: Campaign) -> dict[str, object]:
+    return {
+        "status": campaign.status.value,
+        "workflow_run_id": campaign.workflow_run_id,
+        "error": campaign.error,
+        "finished_at": campaign.finished_at,
+        "documents": [document.to_dict() for document in campaign.documents],
+        "summary": campaign.summary,
+        "pushes": campaign.pushes,
+    }
+
+
+class SqlQaCampaignRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, campaign_id: str) -> Campaign | None:
+        row = await self._session.get(QaCampaignRow, campaign_id)
+        return _campaign(row) if row else None
+
+    async def page(self, *, limit: int, offset: int) -> list[Campaign]:
+        rows = await self._session.scalars(
+            select(QaCampaignRow)
+            .order_by(QaCampaignRow.created_at.desc(), QaCampaignRow.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return [_campaign(row) for row in rows]
+
+    async def count(self) -> int:
+        return int(await self._session.scalar(select(func.count()).select_from(QaCampaignRow)) or 0)
+
+    async def list_active(self, limit: int) -> list[Campaign]:
+        active = [RunStatus.QUEUED.value, RunStatus.RUNNING.value]
+        rows = await self._session.scalars(
+            select(QaCampaignRow)
+            .where(QaCampaignRow.status.in_(active))
+            .order_by(QaCampaignRow.created_at.desc())
+            .limit(limit)
+        )
+        return [_campaign(row) for row in rows]
+
+    async def add(self, campaign: Campaign) -> None:
+        self._session.add(
+            QaCampaignRow(
+                id=campaign.id,
+                name=campaign.name,
+                language=campaign.language,
+                created_by=campaign.created_by,
+                created_at=campaign.created_at,
+                **_campaign_values(campaign),
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, campaign: Campaign) -> None:
+        await self._session.execute(
+            update(QaCampaignRow).where(QaCampaignRow.id == campaign.id).values(**_campaign_values(campaign))
+        )
+
+    async def delete(self, campaign_id: str) -> None:
+        await self._session.execute(delete(QaOperationRow).where(QaOperationRow.campaign_id == campaign_id))
+        await self._session.execute(delete(QaCampaignRow).where(QaCampaignRow.id == campaign_id))
+
+
+def _operation(row: QaOperationRow) -> Operation:
+    return Operation(
+        id=row.id,
+        campaign_id=row.campaign_id,
+        kind=OperationKind(row.kind),
+        requirement_ids=list(row.requirement_ids or []),
+        instructions=row.instructions,
+        status=RunStatus(row.status),
+        workflow_run_id=row.workflow_run_id,
+        error=row.error,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+    )
+
+
+class SqlQaOperationRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def list_for_campaign(self, campaign_id: str) -> list[Operation]:
+        rows = await self._session.scalars(
+            select(QaOperationRow)
+            .where(QaOperationRow.campaign_id == campaign_id)
+            .order_by(QaOperationRow.created_at.desc(), QaOperationRow.id.desc())
+        )
+        return [_operation(row) for row in rows]
+
+    async def add(self, operation: Operation) -> None:
+        self._session.add(
+            QaOperationRow(
+                id=operation.id,
+                campaign_id=operation.campaign_id,
+                kind=operation.kind.value,
+                requirement_ids=operation.requirement_ids,
+                instructions=operation.instructions,
+                status=operation.status.value,
+                workflow_run_id=operation.workflow_run_id,
+                error=operation.error,
+                created_by=operation.created_by,
+                created_at=operation.created_at,
+                finished_at=operation.finished_at,
+            )
+        )
+        await self._session.flush()
+
+    async def update(self, operation: Operation) -> None:
+        await self._session.execute(
+            update(QaOperationRow)
+            .where(QaOperationRow.id == operation.id)
+            .values(status=operation.status.value, error=operation.error, finished_at=operation.finished_at)
+        )

@@ -99,6 +99,14 @@ jobs:
       ADMIN_EMAIL: admin@example.com
       ADMIN_PASSWORD: Mot-de-passe-de-ci-1
       MOCK_STREAM_DELAY_MS: "0"
+      # Agent QA : embeddings et Xray simulés par le faux modèle.
+      EMBEDDING_MODEL: openai/mock-embedding
+      EMBEDDING_API_KEY: mock
+      EMBEDDING_API_BASE: http://mock-llm:8080/v1
+      XRAY_BASE_URL: http://mock-llm:8080/xray
+      XRAY_CLIENT_ID: mock
+      XRAY_CLIENT_SECRET: mock
+      JIRA_BASE_URL: https://jira.example.test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
