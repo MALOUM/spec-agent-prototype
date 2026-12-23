@@ -71,6 +71,23 @@ describe("reduceActivity", () => {
     expect(scope.items[0]).toMatchObject({ type: "tool", state: "done" });
   });
 
+  it("efface les fils en échec quand le run est relancé, et garde les sections rédigées", () => {
+    let state = reduceActivity(EMPTY_ACTIVITY, [
+      { kind: "scope_start", scope: "vue", title: "Vue d'ensemble" },
+      { kind: "scope_end", scope: "vue", ok: true },
+      { kind: "scope_start", scope: "archi", title: "Architecture" },
+      { kind: "scope_end", scope: "archi", ok: false, message: "Le modèle n'a pas répondu." },
+      { kind: "scope_start", scope: "donnees", title: "Données" },
+    ]);
+    expect(state.scopes["archi"]?.state).toBe("error");
+    state = reduceActivity(state, [{ kind: "reset", scope: "prep" }]);
+    expect(state.order).toEqual(["vue"]);
+    expect(state.scopes["archi"]).toBeUndefined();
+    state = reduceActivity(state, [{ kind: "scope_start", scope: "archi", title: "Architecture" }]);
+    expect(state.scopes["archi"]?.state).toBe("running");
+    expect(state.order).toEqual(["vue", "archi"]);
+  });
+
   it("ignore les événements invalides", () => {
     const state = reduceActivity(EMPTY_ACTIVITY, [
       { kind: "text", scope: "" },

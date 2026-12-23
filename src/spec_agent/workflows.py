@@ -13,7 +13,7 @@ from datetime import timedelta
 from hatchet_sdk import Context, Hatchet, NonRetryableError
 from pydantic import BaseModel
 
-from . import chat, failures, pipeline, tracing
+from . import chat, failures, live, pipeline, tracing
 from .config import load_settings
 from .repo import RepoError
 from .storage import Storage, run_prefix
@@ -99,6 +99,10 @@ def _resumed_source(storage: Storage, input: GenerateSpecInput) -> dict | None:
 def ingest(input: GenerateSpecInput, ctx: Context) -> dict:
     settings, storage = _deps()
     source = {"repo": input.repo, "ref": input.ref, "zip": bool(input.source_zip_key)}
+    if input.resume and ctx.attempt_number <= 1:
+        # L'écran oublie les fils en échec de la tentative précédente : les sections qui vont
+        # repartir ne restent pas affichées « Échec » en attendant leur tour.
+        live.emit("reset", run_id=input.run_id, scope=live.PREP)
     try:
         with (
             failures.reported(input.run_id, "ingest"),
