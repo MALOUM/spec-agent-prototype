@@ -4,6 +4,8 @@ import type { PassageNote } from "./passage";
 
 import type {
   Chat,
+  JiraProject,
+  JiraStatus,
   Prompt,
   PromptSummary,
   Regeneration,
@@ -122,6 +124,9 @@ async function empty(path: string, options?: RequestOptions): Promise<void> {
   await send(path, options);
 }
 
+/** Appels JSON avec session et jeton CSRF, pour les modules d'API propres à une application. */
+export const http = { json, empty };
+
 /** Dépôt d'un zip avec suivi de progression (fetch ne sait pas encore le faire à l'envoi). */
 function uploadZip(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<Upload> {
   return new Promise((resolve, reject) => {
@@ -220,6 +225,10 @@ export const api = {
     json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions`, { method: "POST", body: { text, commit_message } }),
   restorePrompt: (name: string, version: number) =>
     json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions/${version}/restore`, { method: "POST" }),
+
+  // -- Jira (commun aux applications)
+  jiraStatus: () => json<JiraStatus>("/jira/status"),
+  jiraProjects: () => json<JiraProject[]>("/jira/projects"),
 
   // -- système
   systemStatus: () => json<SystemStatus>("/system/status"),

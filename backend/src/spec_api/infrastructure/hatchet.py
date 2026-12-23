@@ -1,7 +1,8 @@
 """Adaptateur Hatchet : déclenche les workflows du worker et lit leur état.
 
-L'API ne partage aucun code avec le worker. Le contrat tient en trois noms de workflow et à la
-forme de leurs entrées (`GenerateSpecInput`, `SectionInput`, `ChatInput` dans `spec_agent.workflows`).
+L'API ne partage aucun code avec le worker. Le contrat tient aux noms des workflows et à la forme de
+leurs entrées (`GenerateSpecInput`, `SectionInput`, `ChatInput`, `BacklogInput`, `BacklogRefineInput`
+dans `spec_agent.workflows`).
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ from spec_api.domain.runs import RunStatus
 GENERATE_WORKFLOW = "generate-spec"
 REGENERATE_WORKFLOW = "regenerate-section"
 CHAT_WORKFLOW = "chat-turn"
+PO_BACKLOG_WORKFLOW = "po-backlog"
+PO_REFINE_WORKFLOW = "po-refine"
 
 _STATUSES = {
     "QUEUED": RunStatus.QUEUED,
@@ -123,6 +126,14 @@ class HatchetWorkflowEngine:
             "user": user,
         }
         return await self._create(CHAT_WORKFLOW, payload, {"run_id": run_id, "turn_id": turn_id})
+
+    async def start_backlog(self, *, backlog_id: str, language: str, user: str) -> str:
+        payload = {"backlog_id": backlog_id, "language": language, "user": user}
+        return await self._create(PO_BACKLOG_WORKFLOW, payload, {"backlog_id": backlog_id})
+
+    async def start_backlog_refine(self, *, backlog_id: str, turn_id: str, user: str) -> str:
+        payload = {"backlog_id": backlog_id, "turn_id": turn_id, "user": user}
+        return await self._create(PO_REFINE_WORKFLOW, payload, {"backlog_id": backlog_id, "turn_id": turn_id})
 
     async def get_state(self, workflow_run_id: str) -> WorkflowState:
         hatchet = await self._hatchet()

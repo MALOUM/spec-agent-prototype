@@ -334,6 +334,11 @@ services:
       LANGFUSE_PROJECT_ID: spec-agent
       LITELLM_BASE_URL: http://litellm:4000
       LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-spec-agent-dev}
+      # Jira Cloud, commun aux agents PO et QA. Vide : l'envoi dans Jira est désactivé.
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-}
       # Adresses vues depuis le navigateur, pour les liens de l'interface.
       HATCHET_PUBLIC_URL: ${HATCHET_PUBLIC_URL:-http://localhost:8888}
       LANGFUSE_PUBLIC_URL: ${LANGFUSE_PUBLIC_URL:-http://localhost:3000}
