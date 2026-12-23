@@ -74,7 +74,15 @@ export function App() {
             <Route index element={<CataloguePage />} />
             {APPS.map((app) => (
               <Route key={app.id} path={appBase(app).slice(1)}>
-                {state.user.apps.includes(app.id) ? app.routes : <Route path="*" element={<NoAccess name={app.name} />} />}
+                {state.user.apps.includes(app.id) ? (
+                  app.routes
+                ) : (
+                  <>
+                    {/* « * » ne couvre pas l'accueil de l'application : il lui faut sa propre route. */}
+                    <Route index element={<NoAccess name={app.name} />} />
+                    <Route path="*" element={<NoAccess name={app.name} />} />
+                  </>
+                )}
               </Route>
             ))}
             {["runs/*", "templates/*", "prompts/*", "observabilite"].map((path) => (
