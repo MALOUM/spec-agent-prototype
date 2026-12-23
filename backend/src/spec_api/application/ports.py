@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from spec_api.domain.jira import IssueDraft, IssueRef, JiraAccount, JiraIssueType, JiraProject
 from spec_api.domain.prompts import PromptSummary, PromptVersion
 from spec_api.domain.runs import Regeneration, Run, RunStatus
 from spec_api.domain.templates import Template
@@ -261,3 +262,23 @@ class HealthProbe(Protocol):
 
 class ModelCatalog(Protocol):
     async def list_models(self) -> list[str]: ...
+
+
+# -- Jira ------------------------------------------------------------------------------
+
+
+class JiraGateway(Protocol):
+    """Jira du portail, commun aux applications qui y envoient leur travail (PO, QA)."""
+
+    @property
+    def enabled(self) -> bool: ...
+    @property
+    def base_url(self) -> str: ...
+    def browse_url(self, key: str) -> str: ...
+    async def myself(self) -> JiraAccount: ...
+    async def projects(self) -> list[JiraProject]: ...
+    async def issue_types(self, project_key: str) -> list[JiraIssueType]: ...
+    async def create_issue(self, draft: IssueDraft) -> IssueRef: ...
+    async def update_issue(self, key: str, draft: IssueDraft) -> IssueRef:
+        """Lève JiraIssueGoneError si le ticket n'existe plus."""
+        ...

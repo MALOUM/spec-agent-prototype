@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     litellm_base_url: str = ""
     litellm_api_key: str = ""
 
+    # Jira Cloud, commun aux applications qui y envoient leur travail (Agent PO, Agent QA).
+    # Le jeton se crée sur https://id.atlassian.com/manage-profile/security/api-tokens.
+    jira_base_url: str = ""
+    jira_email: str = ""
+    jira_api_token: str = ""
+    # Projet proposé par défaut au moment de l'envoi.
+    jira_project_key: str = ""
+
     # Adresses vues depuis le navigateur, pour les liens de l'interface.
     hatchet_public_url: str = "http://localhost:8888"
     langfuse_public_url: str = "http://localhost:3000"

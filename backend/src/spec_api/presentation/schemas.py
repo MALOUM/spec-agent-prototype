@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from spec_api.application.jira import JiraStatus
 from spec_api.application.ports import ServiceHealth, SourceExcerpt, TraceSummary
 from spec_api.application.runs import ChatView, RunDetail, SectionVersion, SectionView, UploadedZip
 from spec_api.domain.prompts import PromptSummary, PromptVersion
@@ -489,3 +490,24 @@ class SystemStatusOut(BaseModel):
     models: list[str]
     prompts_enabled: bool
     max_upload_mb: int
+
+
+# -- Jira ---------------------------------------------------------------------------
+
+
+class JiraStatusOut(BaseModel):
+    configured: bool
+    connected: bool
+    base_url: str
+    account: str
+    default_project: str
+    error: str
+
+    @classmethod
+    def of(cls, status: JiraStatus) -> JiraStatusOut:
+        return cls(**status.__dict__)
+
+
+class JiraProjectOut(BaseModel):
+    key: str
+    name: str

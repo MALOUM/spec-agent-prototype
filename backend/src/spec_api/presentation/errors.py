@@ -65,7 +65,8 @@ def _raised_by_database_driver(exc: BaseException) -> bool:
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(errors.DomainError)
     async def domain_error(request: Request, exc: errors.DomainError) -> JSONResponse:
-        status = _STATUS.get(type(exc), 400)
+        # La classe la plus proche gagne : une erreur Jira est une erreur de service amont.
+        status = next((_STATUS[cls] for cls in type(exc).__mro__ if cls in _STATUS), 400)
         headers = {}
         if isinstance(exc, errors.RateLimitedError):
             headers["Retry-After"] = str(exc.retry_after_s)

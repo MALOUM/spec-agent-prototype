@@ -16,11 +16,13 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from spec_api.application.auth import AuthContext, AuthUseCases, SessionPolicy
+from spec_api.application.jira import JiraUseCases
 from spec_api.application.ports import (
     ActivityFeed,
     ArtifactStore,
     Clock,
     HealthProbe,
+    JiraGateway,
     LoginThrottle,
     ModelCatalog,
     PasswordHasher,
@@ -51,6 +53,7 @@ from spec_api.infrastructure.db.repositories import (
     SqlUserRepository,
 )
 from spec_api.infrastructure.hatchet import HatchetWorkflowEngine
+from spec_api.infrastructure.jira import JiraCloudClient
 from spec_api.infrastructure.langfuse import LangfuseClient
 from spec_api.infrastructure.probes import (
     LiteLLMCatalog,
@@ -158,6 +161,15 @@ class GatewayProvider(Provider):
         )
 
     @provide
+    def jira(self, http: httpx.AsyncClient, settings: Settings) -> JiraGateway:
+        return JiraCloudClient(
+            http,
+            base_url=settings.jira_base_url,
+            email=settings.jira_email,
+            api_token=settings.jira_api_token,
+        )
+
+    @provide
     def prompts(self, langfuse: LangfuseClient) -> PromptRegistry:
         return langfuse
 
@@ -220,6 +232,7 @@ class UseCaseProvider(Provider):
     runs = provide(RunUseCases)
     prompts = provide(PromptUseCases)
     system = provide(SystemUseCases)
+    jira = provide(JiraUseCases)
 
     @provide
     async def auth_context(self, request: Request, auth: AuthUseCases, settings: Settings) -> AuthContext:
