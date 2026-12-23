@@ -64,8 +64,11 @@ navigateur ──► frontend (nginx, :8080) ──/api──► api (FastAPI) �
                                                      └─ prompts, traces ─► Langfuse ◄─ journal ─ LiteLLM ◄── worker
 ```
 
+L'application est un **portail** : après la connexion, la page d'accueil est un catalogue où chaque application a sa carte. Le compte, le thème et la navigation sont communs. Le générateur de spécifications est la première application, à l'adresse `/apps/specifications` ; les anciennes adresses (`/runs/…`, `/templates/…`) y renvoient.
+
 | Écran | Ce qu'on y fait |
 |---|---|
+| Catalogue | Les applications disponibles et celles annoncées, recherche et filtre par catégorie |
 | Spécifications | Liste des runs, état en direct |
 | Nouvelle spécification | Dépôt GitHub ou archive zip, template, langue |
 | Run | Suivi des six étapes, **activité en direct** (le texte de chaque section pendant qu'il s'écrit, les fichiers lus et les recherches de l'agent), lecture de la spec (diagrammes rendus, citations cliquables qui ouvrent le code cité), régénération d'une section avec un retour, **chat avec l'agent orchestrateur** pour affiner la spec, historique avec comparaison, rapport, lien vers les traces |
@@ -73,6 +76,13 @@ navigateur ──► frontend (nginx, :8080) ──/api──► api (FastAPI) �
 | Prompts | Les sept prompts des agents, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
 | Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
 | Comptes, Mon compte | Création des comptes par un administrateur, rôles, mots de passe |
+
+### Ajouter une application au portail
+
+1. Créer `frontend/src/apps/<id>/index.tsx` qui exporte un `PortalApp` (voir `frontend/src/apps/types.ts`) : nom, description, icône, menu et routes relatives à `/apps/<id>`.
+2. L'ajouter à `APPS` dans `frontend/src/apps/registry.ts`. La carte du catalogue, le menu latéral et les routes en découlent.
+
+`UPCOMING_APPS`, dans le même fichier, liste les applications annoncées : une carte « Bientôt », sans écran. Côté API, chaque application apporte ses propres routes sous `/api`.
 
 ### Suivi en direct
 

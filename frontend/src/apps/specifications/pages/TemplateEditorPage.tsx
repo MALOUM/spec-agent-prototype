@@ -3,11 +3,12 @@ import { ArrowLeft, Copy, Save, Trash2 } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
-import { useUser } from "../auth/AuthContext";
-import { useToast } from "../components/toast";
-import { Button, Card, CardHeader, Dialog, ErrorNotice, Field, Input, Notice, PageHeader, Spinner, Textarea } from "../components/ui";
-import { api, ApiError } from "../lib/api";
-import type { Template } from "../lib/types";
+import { specPath } from "../paths";
+import { useUser } from "../../../auth/AuthContext";
+import { useToast } from "../../../components/toast";
+import { Button, Card, CardHeader, Dialog, ErrorNotice, Field, Input, Notice, PageHeader, Spinner, Textarea } from "../../../components/ui";
+import { api, ApiError } from "../../../lib/api";
+import type { Template } from "../../../lib/types";
 
 const STARTER = `# Spécification technique
 
@@ -98,7 +99,7 @@ function Editor({ template }: { template: Template | null }) {
       toast.success(template ? "Template enregistré." : "Template créé.");
       void queryClient.invalidateQueries({ queryKey: ["templates"] });
       queryClient.setQueryData(["template", saved.id], saved);
-      if (!template) void navigate(`/templates/${saved.id}`, { replace: true });
+      if (!template) void navigate(specPath(`/templates/${saved.id}`), { replace: true });
     },
   });
   const duplicate = useMutation({
@@ -106,7 +107,7 @@ function Editor({ template }: { template: Template | null }) {
     onSuccess: (saved) => {
       toast.success("Copie créée : elle est modifiable.");
       void queryClient.invalidateQueries({ queryKey: ["templates"] });
-      void navigate(`/templates/${saved.id}`);
+      void navigate(specPath(`/templates/${saved.id}`));
     },
     onError: (error) => toast.error(error),
   });
@@ -115,7 +116,7 @@ function Editor({ template }: { template: Template | null }) {
     onSuccess: () => {
       toast.success("Template supprimé.");
       void queryClient.invalidateQueries({ queryKey: ["templates"] });
-      void navigate("/templates");
+      void navigate(specPath("/templates"));
     },
     onError: (error) => toast.error(error),
   });
@@ -129,7 +130,7 @@ function Editor({ template }: { template: Template | null }) {
     <form onSubmit={submit}>
       <PageHeader
         back={
-          <Link to="/templates" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
+          <Link to={specPath("/templates")} className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
             <ArrowLeft className="size-4" aria-hidden />
             Templates
           </Link>

@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronRight, LayoutTemplate, Plus } from "lucide-react";
 import { Link } from "react-router";
 
-import { Badge, Card, EmptyState, ErrorNotice, LinkButton, PageHeader, Spinner } from "../components/ui";
-import { api } from "../lib/api";
-import { formatRelative } from "../lib/format";
+import { specPath } from "../paths";
+import { Badge, Card, EmptyState, ErrorNotice, LinkButton, PageHeader, Spinner } from "../../../components/ui";
+import { api } from "../../../lib/api";
+import { formatRelative } from "../../../lib/format";
 
 export function TemplatesPage() {
   const query = useQuery({ queryKey: ["templates"], queryFn: api.templates });
@@ -14,7 +15,7 @@ export function TemplatesPage() {
         title="Templates"
         description="Un template est un plan en Markdown : chaque titre de niveau 2 devient une section, et le commentaire qui le suit donne ses consignes à l'agent."
         actions={
-          <LinkButton to="/templates/new" variant="primary" icon={<Plus className="size-4" aria-hidden />}>
+          <LinkButton to={specPath("/templates/new")} variant="primary" icon={<Plus className="size-4" aria-hidden />}>
             Nouveau template
           </LinkButton>
         }
@@ -32,7 +33,7 @@ export function TemplatesPage() {
           {query.data.map((template) => (
             <Link
               key={template.id}
-              to={`/templates/${template.id}`}
+              to={specPath(`/templates/${template.id}`)}
               className="group flex flex-col rounded-2xl border border-line bg-surface p-5 shadow-card transition-all hover:-translate-y-0.5 hover:border-accent/50 hover:shadow-lift"
             >
               <div className="flex items-start justify-between gap-3">

@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { CircleCheck, CircleX, RefreshCw } from "lucide-react";
 
-import { Button, Card, CardHeader, ErrorNotice, ExternalLink, PageHeader, Spinner } from "../components/ui";
-import { api } from "../lib/api";
-import { cn } from "../lib/cn";
+import { Button, Card, CardHeader, ErrorNotice, ExternalLink, PageHeader, Spinner } from "../../../components/ui";
+import { api } from "../../../lib/api";
+import { cn } from "../../../lib/cn";
 
 const ROLES: Record<string, string> = {
   database: "Comptes, templates et suivi des runs.",

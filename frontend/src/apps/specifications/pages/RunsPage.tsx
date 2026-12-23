@@ -3,11 +3,12 @@ import { ChevronLeft, ChevronRight, FileArchive, FileText, FolderGit2, Plus } fr
 import { useState } from "react";
 import { Link } from "react-router";
 
-import { isActive, RunStatusBadge } from "../components/status";
-import { Button, Card, EmptyState, ErrorNotice, LinkButton, PageHeader, Spinner, Stat } from "../components/ui";
-import { api } from "../lib/api";
-import { formatDateTime, formatDuration, formatNumber, formatRelative } from "../lib/format";
-import type { Run } from "../lib/types";
+import { specPath } from "../paths";
+import { isActive, RunStatusBadge } from "../../../components/status";
+import { Button, Card, EmptyState, ErrorNotice, LinkButton, PageHeader, Spinner, Stat } from "../../../components/ui";
+import { api } from "../../../lib/api";
+import { formatDateTime, formatDuration, formatNumber, formatRelative } from "../../../lib/format";
+import type { Run } from "../../../lib/types";
 
 const PAGE_SIZE = 20;
 
@@ -16,7 +17,7 @@ function RunRow({ run }: { run: Run }) {
   return (
     <li>
       <Link
-        to={`/runs/${run.id}`}
+        to={specPath(`/runs/${run.id}`)}
         className="group grid items-center gap-x-4 gap-y-2 px-5 py-4 transition-colors hover:bg-raised/60 sm:grid-cols-[minmax(0,1fr)_auto] lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto_auto]"
       >
         <div className="flex min-w-0 items-center gap-3">
@@ -87,7 +88,7 @@ export function RunsPage() {
         title="Spécifications"
         description="Chaque run lit un dépôt et rédige sa spécification technique en suivant un template."
         actions={
-          <LinkButton to="/runs/new" variant="primary" icon={<Plus className="size-4" aria-hidden />}>
+          <LinkButton to={specPath("/runs/new")} variant="primary" icon={<Plus className="size-4" aria-hidden />}>
             Nouvelle spécification
           </LinkButton>
         }
@@ -104,7 +105,7 @@ export function RunsPage() {
             title="Aucune spécification pour l'instant"
             description="Indiquez un dépôt GitHub ou déposez une archive zip, choisissez un template : l'agent s'occupe du reste."
             action={
-              <LinkButton to="/runs/new" variant="primary" icon={<Plus className="size-4" aria-hidden />}>
+              <LinkButton to={specPath("/runs/new")} variant="primary" icon={<Plus className="size-4" aria-hidden />}>
                 Générer ma première spécification
               </LinkButton>
             }
