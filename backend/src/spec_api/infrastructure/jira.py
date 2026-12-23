@@ -269,11 +269,12 @@ class JiraCloudClient:
             "description": markdown_to_adf(draft.description),
             "labels": list(draft.labels),
         }
+        if draft.parent_key:
+            # À la mise à jour aussi : une story déplacée d'un epic à l'autre suit dans Jira.
+            fields["parent"] = {"key": draft.parent_key}
         if creating:
             fields["project"] = {"key": draft.project_key}
             fields["issuetype"] = {"id": draft.issue_type_id}
-            if draft.parent_key:
-                fields["parent"] = {"key": draft.parent_key}
         return fields
 
     async def create_issue(self, draft: IssueDraft) -> IssueRef:

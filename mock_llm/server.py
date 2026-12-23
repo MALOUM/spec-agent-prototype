@@ -60,11 +60,49 @@ def decide_chat(messages: list[dict], system_text: str, tool_results: list[str])
     return {"text": "\n".join(lines)}
 
 
+def decide_po(system_text: str, user_text: str) -> dict:
+    """Agent PO : epics tirés des titres du document, deux stories par epic, affinage visible."""
+    story = {
+        "title": "Consulter le résultat simulé",
+        "as_a": "utilisateur",
+        "i_want": "voir une story produite par le faux modèle",
+        "so_that": "le parcours puisse être vérifié sans clé de modèle",
+        "acceptance_criteria": ["La story s'affiche dans le backlog.", "À préciser : contenu simulé."],
+        "priority": "medium",
+        "points": 3,
+        "source": "document simulé",
+    }
+    if "Découpe ce document en epics" in system_text:
+        titles = re.findall(r"^##\s+(.+)$", user_text, re.MULTILINE)[:3] or ["Epic simulé"]
+        epics = [{"title": t.strip()[:80], "description": f"Epic simulé pour « {t.strip()[:80]} ».", "scope": t.strip()[:80]} for t in titles]
+        return {"text": json.dumps({"epics": epics})}
+    if "Rédige les user stories de l'epic" in system_text:
+        second = {**story, "title": "Exporter le résultat simulé", "priority": "low", "points": 5}
+        return {"text": json.dumps({"stories": [story, second]})}
+    scope = re.search(r"<portee>(\w+)</portee>", user_text)
+    demand = re.search(r"<demande>\n(.*?)\n</demande>", user_text, re.DOTALL)
+    note = f"Affiné : {(demand.group(1) if demand else '').strip()[:120]}"
+    element = re.search(r"<element>\n(.*?)\n</element>", user_text, re.DOTALL)
+    try:
+        current = json.loads(element.group(1)) if element else {}
+    except json.JSONDecodeError:
+        current = {}
+    if scope and scope.group(1) == "story":
+        target = current.get("story") or story
+        return {"text": json.dumps({"stories": [{**target, "acceptance_criteria": [*target.get("acceptance_criteria", []), note]}]})}
+    if scope and scope.group(1) == "epic":
+        epic = current.get("epic") or {"title": "Epic simulé", "description": "", "stories": []}
+        return {"text": json.dumps({"epic": {**epic, "description": (epic.get("description", "") + " " + note).strip(), "stories": [*epic.get("stories", []), story]}})}
+    return {"text": json.dumps({"epic": {"title": "Epic ajouté (simulé)", "description": note, "stories": [story]}})}
+
+
 def decide(messages: list[dict]) -> dict:
     tool_results = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     user_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "user")
 
     system_text = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
+    if system_text.lstrip().startswith("Tu es un Product Owner"):
+        return decide_po(system_text, user_text)
     # Appels simples (sans outils) de l'indexation et de la relecture : JSON minimal mais valide.
     if "pour en dresser la carte" in system_text:
         paths = re.findall(r'<fichier path="([^"]+)"', user_text)

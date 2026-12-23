@@ -17,9 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from spec_api.application.auth import AuthContext, AuthUseCases, SessionPolicy
 from spec_api.application.jira import JiraUseCases
+from spec_api.application.po import BacklogUseCases
 from spec_api.application.ports import (
     ActivityFeed,
     ArtifactStore,
+    BacklogRepository,
     Clock,
     HealthProbe,
     JiraGateway,
@@ -45,6 +47,7 @@ from spec_api.application.templates import TemplateUseCases
 from spec_api.application.users import UserUseCases
 from spec_api.infrastructure.activity import RedisActivityFeed
 from spec_api.infrastructure.db.repositories import (
+    SqlBacklogRepository,
     SqlRegenerationRepository,
     SqlRunRepository,
     SqlSessionRepository,
@@ -98,6 +101,7 @@ class DatabaseProvider(Provider):
     templates = provide(SqlTemplateRepository, provides=TemplateRepository, scope=Scope.REQUEST)
     runs = provide(SqlRunRepository, provides=RunRepository, scope=Scope.REQUEST)
     regenerations = provide(SqlRegenerationRepository, provides=RegenerationRepository, scope=Scope.REQUEST)
+    backlogs = provide(SqlBacklogRepository, provides=BacklogRepository, scope=Scope.REQUEST)
 
 
 class SecurityProvider(Provider):
@@ -233,6 +237,7 @@ class UseCaseProvider(Provider):
     prompts = provide(PromptUseCases)
     system = provide(SystemUseCases)
     jira = provide(JiraUseCases)
+    backlogs = provide(BacklogUseCases)
 
     @provide
     async def auth_context(self, request: Request, auth: AuthUseCases, settings: Settings) -> AuthContext:

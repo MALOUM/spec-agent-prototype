@@ -108,6 +108,17 @@ class FakeEngine:
     async def start_chat(self, **payload: Any) -> str:
         return self._start("chat", payload)
 
+    async def start_backlog(self, **payload: Any) -> str:
+        return self._start("backlog", payload)
+
+    async def start_backlog_refine(self, **payload: Any) -> str:
+        return self._start("backlog-refine", payload)
+
+    def finish(self, workflow_id: str, status: RunStatus = RunStatus.COMPLETED, error: str = "") -> None:
+        """Termine un workflow à tâche unique (backlog, affinage)."""
+        task = WorkflowTask(name="task", status=status, error=error)
+        self.states[workflow_id] = WorkflowState(status=status, tasks=[task], error=error)
+
     async def get_state(self, workflow_run_id: str) -> WorkflowState:
         if self.down:
             raise UpstreamError("Hatchet injoignable")

@@ -24,7 +24,7 @@ from spec_api.infrastructure.tracing import configure_tracing
 from spec_api.ioc import production_providers
 from spec_api.presentation.errors import install_error_handlers
 from spec_api.presentation.middleware import SecurityMiddleware
-from spec_api.presentation.routers import auth, jira, prompts, runs, system, templates, users
+from spec_api.presentation.routers import auth, jira, po, prompts, runs, system, templates, users
 
 log = structlog.get_logger("startup")
 
@@ -95,7 +95,7 @@ def create_app(settings: Settings | None = None, providers: list[Provider] | Non
     install_error_handlers(app)
 
     api = APIRouter(prefix="/api/v1")
-    for module in (auth, users, templates, runs, prompts, system, jira):
+    for module in (auth, users, templates, runs, prompts, system, jira, po):
         api.include_router(module.router)
     app.include_router(api)
 

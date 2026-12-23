@@ -82,14 +82,14 @@ async def test_create_issue_sends_basic_auth_parent_and_adf() -> None:
     assert fields["description"]["content"][0]["type"] == "bulletList"
 
 
-async def test_update_never_moves_the_issue_and_reports_a_deleted_one() -> None:
+async def test_update_keeps_project_and_type_and_reports_a_deleted_issue() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404 if request.url.path.endswith("DEMO-9") else 204)
 
     jira, seen = client_for(handler)
     draft = IssueDraft("DEMO", "10001", "Titre", "texte", parent_key="DEMO-1")
     assert (await jira.update_issue("DEMO-2", draft)).key == "DEMO-2"
-    assert set(json.loads(seen[0].content)["fields"]) == {"summary", "description", "labels"}
+    assert set(json.loads(seen[0].content)["fields"]) == {"summary", "description", "labels", "parent"}
     with pytest.raises(JiraIssueGoneError):
         await jira.update_issue("DEMO-9", draft)
 
