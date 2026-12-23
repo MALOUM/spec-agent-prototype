@@ -1,3 +1,4 @@
+import { Lock } from "lucide-react";
 import { Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router";
 
@@ -23,6 +24,21 @@ function NotFound() {
     <EmptyState
       title="Page introuvable"
       description="Cette adresse ne correspond à aucun écran."
+      action={
+        <LinkButton to="/" variant="primary">
+          Retour au catalogue
+        </LinkButton>
+      }
+    />
+  );
+}
+
+function NoAccess({ name }: { name: string }) {
+  return (
+    <EmptyState
+      icon={<Lock className="size-6" aria-hidden />}
+      title="Accès non ouvert"
+      description={`Votre compte n'a pas accès à « ${name} ». Un administrateur peut vous l'ouvrir depuis l'écran Comptes.`}
       action={
         <LinkButton to="/" variant="primary">
           Retour au catalogue
@@ -58,7 +74,7 @@ export function App() {
             <Route index element={<CataloguePage />} />
             {APPS.map((app) => (
               <Route key={app.id} path={appBase(app).slice(1)}>
-                {app.routes}
+                {state.user.apps.includes(app.id) ? app.routes : <Route path="*" element={<NoAccess name={app.name} />} />}
               </Route>
             ))}
             {["runs/*", "templates/*", "prompts/*", "observabilite"].map((path) => (

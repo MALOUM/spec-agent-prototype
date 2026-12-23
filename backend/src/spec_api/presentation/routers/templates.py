@@ -1,11 +1,18 @@
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from spec_api.application.auth import AuthContext
 from spec_api.application.templates import TemplateUseCases
+from spec_api.domain.apps import SPECIFICATIONS
+from spec_api.presentation.access import app_access
 from spec_api.presentation.schemas import TemplateIn, TemplateOut, TemplatePreviewIn, TemplatePreviewOut
 
-router = APIRouter(prefix="/templates", tags=["templates"], route_class=DishkaRoute)
+router = APIRouter(
+    prefix="/templates",
+    tags=["templates"],
+    route_class=DishkaRoute,
+    dependencies=[Depends(app_access(SPECIFICATIONS))],
+)
 
 
 @router.get("")

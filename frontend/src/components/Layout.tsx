@@ -12,7 +12,7 @@ import {
 import { Fragment, type ReactNode, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
 
-import { appForPath, APPS } from "../apps/registry";
+import { appForPath, appsFor } from "../apps/registry";
 import { appBase } from "../apps/types";
 import { useAuth, useUser } from "../auth/AuthContext";
 import { cn } from "../lib/cn";
@@ -74,7 +74,10 @@ export function Layout() {
   const { logout } = useAuth();
   const [dark, toggleTheme] = useTheme();
   const location = useLocation();
-  const app = appForPath(location.pathname);
+  const myApps = appsFor(user);
+  // Une application fermée à ce compte n'affiche pas son menu : la page explique le refus.
+  const opened = appForPath(location.pathname);
+  const app = opened && myApps.includes(opened) ? opened : undefined;
   // Le menu mobile se referme de lui-même dès que l'on change d'écran.
   const [menuPath, setMenuPath] = useState<string | null>(null);
   const menuOpen = menuPath === location.pathname;
@@ -145,8 +148,8 @@ export function Layout() {
               <NavItem to="/" end icon={<LayoutGrid className={icon} aria-hidden />}>
                 Catalogue
               </NavItem>
-              <SectionTitle>Applications</SectionTitle>
-              {APPS.map((entry) => (
+              {myApps.length > 0 && <SectionTitle>Applications</SectionTitle>}
+              {myApps.map((entry) => (
                 <NavItem key={entry.id} to={appBase(entry)} icon={<entry.icon className={icon} aria-hidden />}>
                   {entry.name}
                 </NavItem>

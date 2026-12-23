@@ -34,6 +34,7 @@ def _user(row: UserRow) -> User:
         password_hash=row.password_hash,
         is_active=row.is_active,
         created_at=row.created_at,
+        apps=tuple(row.apps or ()),
     )
 
 
@@ -74,6 +75,7 @@ class SqlUserRepository:
                 password_hash=user.password_hash,
                 is_active=user.is_active,
                 created_at=user.created_at,
+                apps=list(user.apps),
             )
         )
         await self._session.flush()
@@ -87,6 +89,7 @@ class SqlUserRepository:
                 role=user.role.value,
                 password_hash=user.password_hash,
                 is_active=user.is_active,
+                apps=list(user.apps),
             )
         )
 

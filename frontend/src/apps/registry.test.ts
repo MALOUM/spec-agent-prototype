@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { appForPath, APPS } from "./registry";
+import { appForPath, APPS, appsFor } from "./registry";
 import { appBase } from "./types";
 
 describe("registre des applications", () => {
@@ -19,6 +19,11 @@ describe("registre des applications", () => {
     expect(appForPath("/")).toBeUndefined();
     expect(appForPath("/compte")).toBeUndefined();
     expect(appForPath("/apps/specifications-bis")).toBeUndefined();
+  });
+
+  it("ne garde que les applications ouvertes au compte", () => {
+    expect(appsFor({ apps: [] })).toEqual([]);
+    expect(appsFor({ apps: ["specifications", "inconnue"] }).map((app) => app.id)).toEqual(["specifications"]);
   });
 
   it("place chaque application sous /apps", () => {

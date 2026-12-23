@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 
+from .apps import APP_IDS
 from .errors import InvalidInputError
 
 _EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}$")
@@ -44,10 +45,20 @@ class User:
     password_hash: str
     is_active: bool
     created_at: datetime
+    # Applications ouvertes à ce compte par un administrateur.
+    apps: tuple[str, ...] = field(default=())
 
     @property
     def is_admin(self) -> bool:
         return self.role is Role.ADMIN
+
+    @property
+    def accessible_apps(self) -> tuple[str, ...]:
+        """Un administrateur accède à toutes les applications."""
+        return APP_IDS if self.is_admin else tuple(app for app in APP_IDS if app in self.apps)
+
+    def can_access(self, app_id: str) -> bool:
+        return app_id in self.accessible_apps
 
 
 @dataclass

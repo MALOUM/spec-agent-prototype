@@ -6,6 +6,11 @@ import { appBase, type PortalApp, type UpcomingApp } from "./types";
 /** Les applications du portail, dans l'ordre du catalogue. */
 export const APPS: PortalApp[] = [specificationsApp];
 
+/** Les applications ouvertes à un compte, dans l'ordre du catalogue. */
+export function appsFor(user: { apps: string[] }): PortalApp[] {
+  return APPS.filter((app) => user.apps.includes(app.id));
+}
+
 /**
  * Applications annoncées, pas encore construites. Quand l'une d'elles est prête, sa ligne quitte
  * cette liste et son `PortalApp` rejoint `APPS`.
@@ -15,14 +20,14 @@ export const UPCOMING_APPS: UpcomingApp[] = [
     id: "qa",
     name: "Agent QA",
     description:
-      "À partir d'une spécification, l'agent écrit les scénarios de test en Gherkin et pousse la campagne de tests dans Jira.",
+      "Chargez une spécification : l'agent écrit les scénarios de test en Gherkin et pousse la campagne de tests dans Jira (Xray).",
     category: "Qualité",
     icon: ClipboardCheck,
   },
   {
     id: "po",
     name: "Agent PO",
-    description: "À partir d'une spécification, l'agent découpe le travail en epics et en user stories.",
+    description: "Chargez une spécification : l'agent propose les epics et les user stories, vous les ajustez, puis il les envoie dans Jira.",
     category: "Produit",
     icon: ListTree,
   },

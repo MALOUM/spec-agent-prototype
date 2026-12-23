@@ -1,13 +1,20 @@
 from typing import Annotated
 
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Depends, Path, Query
 
 from spec_api.application.auth import AuthContext
 from spec_api.application.prompts import PromptUseCases
+from spec_api.domain.apps import SPECIFICATIONS
+from spec_api.presentation.access import app_access
 from spec_api.presentation.schemas import PromptOut, PromptPublishIn, PromptSummaryOut
 
-router = APIRouter(prefix="/prompts", tags=["prompts"], route_class=DishkaRoute)
+router = APIRouter(
+    prefix="/prompts",
+    tags=["prompts"],
+    route_class=DishkaRoute,
+    dependencies=[Depends(app_access(SPECIFICATIONS))],
+)
 
 
 @router.get("")

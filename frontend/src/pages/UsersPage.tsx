@@ -2,14 +2,56 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, UserPlus } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
+import { APPS } from "../apps/registry";
 import { useUser } from "../auth/AuthContext";
 import { useToast } from "../components/toast";
 import { Badge, Button, Card, Dialog, ErrorNotice, Field, Input, PageHeader, Select, Spinner } from "../components/ui";
 import { api } from "../lib/api";
+import { cn } from "../lib/cn";
 import { formatDateTime } from "../lib/format";
 import type { Role, User } from "../lib/types";
 
 const MIN_PASSWORD = 12;
+
+/** Cases à cocher des applications ouvertes à un compte. */
+function AppAccess({
+  value,
+  onChange,
+  disabled,
+  label,
+}: {
+  value: string[];
+  onChange: (apps: string[]) => void;
+  disabled?: boolean;
+  label: string;
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-wrap gap-1.5">
+      {APPS.map((app) => {
+        const granted = value.includes(app.id);
+        return (
+          <label
+            key={app.id}
+            className={cn(
+              "inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-[13px] font-medium transition-colors",
+              granted ? "border-accent/40 bg-accent-soft text-accent" : "border-line text-muted hover:bg-raised",
+              disabled && "pointer-events-none opacity-60",
+            )}
+          >
+            <input
+              type="checkbox"
+              className="size-3.5 accent-(--accent)"
+              checked={granted}
+              disabled={disabled}
+              onChange={() => onChange(granted ? value.filter((id) => id !== app.id) : [...value, app.id])}
+            />
+            {app.name}
+          </label>
+        );
+      })}
+    </div>
+  );
+}
 
 function CreateDialog({ onClose }: { onClose: () => void }) {
   const toast = useToast();
@@ -18,8 +60,9 @@ function CreateDialog({ onClose }: { onClose: () => void }) {
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<Role>("member");
+  const [apps, setApps] = useState<string[]>([]);
   const mutation = useMutation({
-    mutationFn: () => api.createUser({ email: email.trim(), display_name: displayName.trim(), password, role }),
+    mutationFn: () => api.createUser({ email: email.trim(), display_name: displayName.trim(), password, role, apps }),
     onSuccess: (user) => {
       toast.success(`Compte créé pour ${user.email}.`);
       void queryClient.invalidateQueries({ queryKey: ["users"] });
@@ -67,6 +110,21 @@ function CreateDialog({ onClose }: { onClose: () => void }) {
             </Select>
           )}
         </Field>
+        <div>
+          <p className="mb-1.5 text-sm font-medium">Applications</p>
+          {role === "admin" ? (
+            <p className="text-sm text-muted">Un administrateur accède à toutes les applications.</p>
+          ) : (
+            <>
+              <AppAccess label="Applications ouvertes à ce compte" value={apps} onChange={setApps} />
+              <p className="mt-1.5 text-xs text-faint">
+                {apps.length === 0
+                  ? "Sans application cochée, ce compte ne pourra rien ouvrir."
+                  : "Modifiable ensuite depuis la liste des comptes."}
+              </p>
+            </>
+          )}
+        </div>
         {mutation.isError && <ErrorNotice error={mutation.error} />}
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="ghost" onClick={onClose}>
@@ -144,7 +202,7 @@ export function UsersPage() {
     <>
       <PageHeader
         title="Comptes"
-        description="Il n'y a pas d'inscription libre : un administrateur crée chaque compte."
+        description="Il n'y a pas d'inscription libre : un administrateur crée chaque compte et choisit les applications qu'il ouvre."
         actions={
           <Button variant="primary" onClick={() => setCreating(true)} icon={<UserPlus className="size-4" aria-hidden />}>
             Nouveau compte
@@ -157,11 +215,12 @@ export function UsersPage() {
         <ErrorNotice error={query.error} retry={() => void query.refetch()} />
       ) : (
         <Card className="overflow-x-auto">
-          <table className="w-full min-w-[640px] text-sm">
+          <table className="w-full min-w-[980px] text-sm">
             <thead>
               <tr className="border-b border-line text-left text-xs tracking-wide text-faint uppercase">
                 <th scope="col" className="px-5 py-3 font-medium">Compte</th>
                 <th scope="col" className="px-5 py-3 font-medium">Rôle</th>
+                <th scope="col" className="px-5 py-3 font-medium">Applications</th>
                 <th scope="col" className="px-5 py-3 font-medium">État</th>
                 <th scope="col" className="px-5 py-3 font-medium">Créé le</th>
                 <th scope="col" className="px-5 py-3 text-right font-medium">Actions</th>
@@ -185,11 +244,23 @@ export function UsersPage() {
                         value={user.role}
                         disabled={self || update.isPending}
                         onChange={(event) => update.mutate({ id: user.id, body: { role: event.target.value } })}
-                        className="h-8 w-40"
+                        className="h-8 w-40 min-w-40"
                       >
                         <option value="member">Membre</option>
                         <option value="admin">Administrateur</option>
                       </Select>
+                    </td>
+                    <td className="px-5 py-3.5">
+                      {user.role === "admin" ? (
+                        <span className="text-muted">Toutes</span>
+                      ) : (
+                        <AppAccess
+                          label={`Applications de ${user.email}`}
+                          value={user.apps}
+                          disabled={update.isPending}
+                          onChange={(apps) => update.mutate({ id: user.id, body: { apps } })}
+                        />
+                      )}
                     </td>
                     <td className="px-5 py-3.5">
                       {user.is_active ? <Badge tone="ok">Actif</Badge> : <Badge tone="warn">Désactivé</Badge>}

@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from conftest import Client, make_client
 
-MEMBER = {"email": "membre@example.com", "display_name": "Membre", "password": "Mot-de-passe-membre-1"}
+MEMBER = {
+    "email": "membre@example.com",
+    "display_name": "Membre",
+    "password": "Mot-de-passe-membre-1",
+    "apps": ["specifications"],
+}
 
 
 async def member_client(app, admin: Client) -> Client:  # type: ignore[no-untyped-def]
@@ -134,3 +139,38 @@ async def test_system_status_lists_worker_and_reports_database_outage(app, clien
     wrapped.__cause__ = OperationalError("SELECT 1", {}, ConnectionRefusedError("refusé"))
     assert _database_is_down(wrapped) and _database_is_down(ConnectionRefusedError("refusé"))
     assert not _database_is_down(ValueError("autre"))
+
+
+async def test_access_is_granted_per_application(app, client: Client) -> None:  # type: ignore[no-untyped-def]
+    # Un administrateur accède à tout, sans qu'on lui ouvre quoi que ce soit.
+    assert (await client.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications"]
+
+    created = await client.post("/api/v1/users", json={**MEMBER, "apps": []})
+    assert created.status_code == 201 and created.json()["apps"] == []
+    member = make_client(app)
+    assert (await member.login(MEMBER["email"], MEMBER["password"])).status_code == 200
+
+    # Sans accès : les routes de l'application répondent 403, le compte reste utilisable.
+    for path in ("/api/v1/runs", "/api/v1/templates", "/api/v1/prompts"):
+        assert (await member.get(path)).status_code == 403, path
+    assert (await member.post("/api/v1/templates/preview", json={"content": "# A"})).status_code == 403
+    assert (await member.get("/api/v1/auth/me")).status_code == 200
+
+    # L'administrateur ouvre l'application : l'accès suit aussitôt, sans reconnexion.
+    opened = await client.patch(f"/api/v1/users/{created.json()['id']}", json={"apps": ["specifications"]})
+    assert opened.status_code == 200 and opened.json()["apps"] == ["specifications"]
+    assert (await member.get("/api/v1/runs")).status_code == 200
+    assert (await member.get("/api/v1/auth/me")).json()["user"]["apps"] == ["specifications"]
+
+    # Une autre modification du compte ne touche pas aux accès ; les retirer referme la porte.
+    renamed = await client.patch(f"/api/v1/users/{created.json()['id']}", json={"display_name": "Autre"})
+    assert renamed.json()["apps"] == ["specifications"]
+    await client.patch(f"/api/v1/users/{created.json()['id']}", json={"apps": []})
+    assert (await member.get("/api/v1/runs")).status_code == 403
+    await member.aclose()
+
+
+async def test_unknown_application_is_rejected(client: Client) -> None:
+    response = await client.post("/api/v1/users", json={**MEMBER, "apps": ["inconnue"]})
+    assert response.status_code in (400, 422)
+    assert len((await client.get("/api/v1/users")).json()) == 1

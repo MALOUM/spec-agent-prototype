@@ -166,9 +166,9 @@ export const api = {
 
   // -- comptes
   users: () => json<User[]>("/users"),
-  createUser: (body: { email: string; display_name: string; password: string; role: string }) =>
+  createUser: (body: { email: string; display_name: string; password: string; role: string; apps: string[] }) =>
     json<User>("/users", { method: "POST", body }),
-  updateUser: (id: string, body: Partial<{ display_name: string; role: string; is_active: boolean; password: string }>) =>
+  updateUser: (id: string, body: Partial<{ display_name: string; role: string; is_active: boolean; password: string; apps: string[] }>) =>
     json<User>(`/users/${encodeURIComponent(id)}`, { method: "PATCH", body }),
 
   // -- templates

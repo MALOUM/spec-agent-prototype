@@ -75,14 +75,18 @@ L'application est un **portail** : après la connexion, la page d'accueil est un
 | Templates | Création et modification, avec aperçu du découpage en sections pendant la saisie |
 | Prompts | Les sept prompts des agents, versionnés dans Langfuse ; un administrateur publie une nouvelle version |
 | Observabilité | État de la base, du stockage, de Hatchet, de LiteLLM et de Langfuse, modèles exposés |
-| Comptes, Mon compte | Création des comptes par un administrateur, rôles, mots de passe |
+| Comptes, Mon compte | Création des comptes par un administrateur, rôles, applications ouvertes à chacun, mots de passe |
 
 ### Ajouter une application au portail
 
 1. Créer `frontend/src/apps/<id>/index.tsx` qui exporte un `PortalApp` (voir `frontend/src/apps/types.ts`) : nom, description, icône, menu et routes relatives à `/apps/<id>`.
 2. L'ajouter à `APPS` dans `frontend/src/apps/registry.ts`. La carte du catalogue, le menu latéral et les routes en découlent.
 
-`UPCOMING_APPS`, dans le même fichier, liste les applications annoncées : une carte « Bientôt », sans écran. Côté API, chaque application apporte ses propres routes sous `/api`.
+3. Côté API, ajouter son identifiant à `APP_IDS` (`backend/src/spec_api/domain/apps.py`) et poser `dependencies=[Depends(app_access("<id>"))]` sur ses routeurs.
+
+`UPCOMING_APPS`, dans le registre du frontend, liste les applications annoncées : une carte « Bientôt », sans écran.
+
+**Accès par application.** Un administrateur accède à tout. Un membre n'ouvre que les applications cochées pour lui dans l'écran Comptes ; les autres apparaissent verrouillées dans le catalogue et leurs routes d'API répondent 403. La migration `0002` laisse aux comptes existants l'accès au générateur de spécifications.
 
 ### Suivi en direct
 

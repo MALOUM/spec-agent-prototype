@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Search } from "lucide-react";
+import { ArrowRight, Check, Lock, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 
@@ -17,8 +17,26 @@ function normalize(text: string): string {
     .toLowerCase();
 }
 
-function AppCard({ app }: { app: PortalApp }) {
+function AppCard({ app, locked }: { app: PortalApp; locked: boolean }) {
   const Icon = app.icon;
+  if (locked) {
+    return (
+      <li className="flex h-full flex-col rounded-2xl border border-line bg-surface/60 p-5">
+        <div className="flex items-start justify-between gap-3">
+          <span className="grid size-11 place-items-center rounded-xl bg-raised text-faint">
+            <Icon className="size-5" aria-hidden />
+          </span>
+          <Badge>{app.category}</Badge>
+        </div>
+        <h2 className="mt-4 text-[17px] font-semibold tracking-tight text-muted">{app.name}</h2>
+        <p className="mt-1 text-sm text-muted">{app.description}</p>
+        <p className="mt-auto flex items-start gap-2 pt-5 text-sm text-faint">
+          <Lock className="mt-0.5 size-4 shrink-0" aria-hidden />
+          Accès non ouvert. Demandez-le à un administrateur.
+        </p>
+      </li>
+    );
+  }
   return (
     <li>
       <Link
@@ -133,7 +151,7 @@ export function CataloguePage() {
       ) : (
         <ul className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {visible.map((app) => (
-            <AppCard key={app.id} app={app} />
+            <AppCard key={app.id} app={app} locked={!user.apps.includes(app.id)} />
           ))}
           {upcoming.map((app) => (
             <UpcomingCard key={app.id} app={app} />

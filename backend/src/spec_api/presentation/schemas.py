@@ -37,6 +37,7 @@ class UserCreateIn(Input):
     display_name: str = Field(default="", max_length=80)
     password: str = Field(max_length=256)
     role: Literal["admin", "member"] = "member"
+    apps: list[str] = Field(default_factory=list, max_length=32)
 
 
 class UserUpdateIn(Input):
@@ -44,6 +45,7 @@ class UserUpdateIn(Input):
     role: Literal["admin", "member"] | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, max_length=256)
+    apps: list[str] | None = Field(default=None, max_length=32)
 
 
 class UserOut(BaseModel):
@@ -53,6 +55,8 @@ class UserOut(BaseModel):
     role: str
     is_active: bool
     created_at: datetime
+    # Applications réellement accessibles : toutes pour un administrateur.
+    apps: list[str]
 
     @classmethod
     def of(cls, user: User) -> UserOut:
@@ -63,6 +67,7 @@ class UserOut(BaseModel):
             role=user.role.value,
             is_active=user.is_active,
             created_at=user.created_at,
+            apps=list(user.accessible_apps),
         )
 
 
