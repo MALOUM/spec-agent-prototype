@@ -276,3 +276,83 @@ async def test_unauthenticated_cannot_reach_run_data(app, client: Client, fakes:
             assert (await anonymous.get(f"/api/v1/runs/{run['id']}{path}")).status_code == 401
         upload = await anonymous.put("/api/v1/uploads/repo-zip", params={"filename": "a.zip"}, content=b"x")
         assert upload.status_code == 401
+
+
+async def test_failed_run_shows_the_cause_written_by_the_worker(client: Client, fakes: Fakes) -> None:
+    run = await create_run(client)
+    opaque = '{"__hatchet_error_metadata__": {"task_run_external_id": "730b7172"}}'
+    fakes.engine.advance(fakes.engine.started[0]["id"], done=3, status=RunStatus.FAILED, error=opaque)
+    fakes.store.put_json_now(
+        f"runs/{run['id']}/error.json",
+        {"message": "Le stockage S3 n'a pas répondu.", "hint": "Relancez le run.", "step": "write_sections"},
+    )
+    detail = (await client.get(f"/api/v1/runs/{run['id']}")).json()
+    assert detail["run"]["error"] == "Le stockage S3 n'a pas répondu. Relancez le run."
+    assert detail["steps"][3]["error"] == "Le stockage S3 n'a pas répondu. Relancez le run."
+
+
+async def test_failed_run_without_recorded_cause_never_shows_a_technical_identifier(
+    client: Client, fakes: Fakes
+) -> None:
+    run = await create_run(client)
+    opaque = '{"__hatchet_error_metadata__": {"task_run_external_id": "730b7172"}}'
+    fakes.engine.advance(fakes.engine.started[0]["id"], done=0, status=RunStatus.FAILED, error=opaque)
+    detail = (await client.get(f"/api/v1/runs/{run['id']}")).json()
+    assert "__hatchet" not in detail["run"]["error"] and "journaux du worker" in detail["run"]["error"]
+    assert "__hatchet" not in detail["steps"][0]["error"]
+
+
+async def test_retry_restarts_a_failed_run_and_keeps_written_sections(client: Client, fakes: Fakes) -> None:
+    run = await create_run(client)
+    url = f"/api/v1/runs/{run['id']}/retry"
+    assert (await client.post(url)).status_code == 409  # un run en cours ne se relance pas
+
+    fakes.engine.advance(fakes.engine.started[0]["id"], done=3, status=RunStatus.FAILED, error="boom")
+    fakes.store.put_json_now(f"runs/{run['id']}/error.json", {"message": "Le modèle n'a pas répondu."})
+    retried = await client.post(url)
+    assert retried.status_code == 200, retried.text
+    body = retried.json()
+    assert body["status"] == "queued" and body["error"] == ""
+    again = fakes.engine.started[-1]
+    assert again["kind"] == "generate" and again["resume"] is True and again["run_id"] == run["id"]
+    assert again["template_key"] == f"runs/{run['id']}/template.md"
+    assert not await fakes.store.exists(f"runs/{run['id']}/error.json")
+
+    detail = (await client.get(f"/api/v1/runs/{run['id']}")).json()
+    assert [s["state"] for s in detail["steps"]] == ["pending"] * 6
+
+    fakes.engine.advance(again["id"], done=6, status=RunStatus.COMPLETED)
+    assert (await client.get(f"/api/v1/runs/{run['id']}")).json()["run"]["status"] == "completed"
+    assert (await client.post(url)).status_code == 409  # un run terminé non plus
+
+
+async def test_completed_run_ignores_the_error_of_a_retried_attempt(client: Client, fakes: Fakes) -> None:
+    run = await create_run(client)
+    opaque = '{"__hatchet_error_metadata__": {"task_run_external_id": "730b7172"}}'
+    fakes.engine.advance(fakes.engine.started[0]["id"], done=6, status=RunStatus.COMPLETED, error=opaque)
+    write_artifacts(fakes, run["id"], written=["vue-d-ensemble", "architecture"], finished=True)
+    assert (await client.get(f"/api/v1/runs/{run['id']}")).json()["run"]["error"] == ""
+
+
+async def test_zip_with_paths_outside_the_repository_is_refused(app, client: Client, fakes: Fakes) -> None:  # type: ignore[no-untyped-def]
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("../../etc/evil.py", "x = 1")
+        archive.writestr("demo/ok.py", "y = 2")
+    refused = await client.put(
+        "/api/v1/uploads/repo-zip", params={"filename": "piege.zip"}, content=buffer.getvalue()
+    )
+    assert refused.status_code == 422 and "sortent du dossier" in refused.json()["error"]["message"]
+
+
+async def test_failure_cause_is_read_from_redis_when_storage_could_not_keep_it(
+    client: Client, fakes: Fakes
+) -> None:
+    run = await create_run(client)
+    fakes.engine.advance(fakes.engine.started[0]["id"], done=3, status=RunStatus.FAILED, error="{}")
+    fakes.activity.failures[(run["id"], "")] = {"message": "Le stockage S3 n'a pas répondu.", "hint": ""}
+    detail = (await client.get(f"/api/v1/runs/{run['id']}")).json()
+    assert detail["run"]["error"] == "Le stockage S3 n'a pas répondu."

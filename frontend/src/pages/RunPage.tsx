@@ -9,6 +9,7 @@ import {
   Download,
   History,
   RefreshCw,
+  RotateCw,
   Trash2,
   TriangleAlert,
 } from "lucide-react";
@@ -739,6 +740,25 @@ function RunView({ runId }: { runId: string }) {
     },
     onError: (error) => toast.error(error),
   });
+  const retry = useMutation({
+    mutationFn: () => api.retryRun(runId),
+    onSuccess: () => {
+      toast.success("Run relancé : les sections déjà rédigées sont gardées.");
+      setParams({ onglet: "suivi" }, { replace: true });
+      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
+    },
+    onError: (error) => toast.error(error),
+  });
+  // Pendant un run, on surveille le worker : sans lui, le run reste « en cours » sans avancer.
+  const runActive = Boolean(detail && isActive(detail.run.status));
+  const system = useQuery({
+    queryKey: ["system"],
+    queryFn: api.systemStatus,
+    enabled: runActive,
+    refetchInterval: runActive ? 15_000 : false,
+  });
+  const workerDown = runActive && system.data?.services.some((service) => service.name === "worker" && !service.ok);
   const remove = useMutation({
     mutationFn: () => api.deleteRun(runId),
     onSuccess: () => {
@@ -750,7 +770,7 @@ function RunView({ runId }: { runId: string }) {
   });
 
   const back = (
-    <Link to="/" className="inline-flex items-center gap-1.5 text-muted hover:text-ink">
+    <Link to="/" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
       <ArrowLeft className="size-4" aria-hidden />
       Spécifications
     </Link>
@@ -814,6 +834,16 @@ function RunView({ runId }: { runId: string }) {
                 Annuler
               </Button>
             )}
+            {(run.status === "failed" || run.status === "cancelled") && (
+              <Button
+                variant="primary"
+                loading={retry.isPending}
+                onClick={() => retry.mutate()}
+                icon={<RotateCw className="size-4" aria-hidden />}
+              >
+                Relancer
+              </Button>
+            )}
             {!active && (
               <Button
                 variant="danger"
@@ -831,14 +861,33 @@ function RunView({ runId }: { runId: string }) {
       {run.status === "failed" && (
         <div className="mb-5">
           <Notice tone="bad" title="Le run a échoué">
-            <span className="break-words">{run.error || "Aucun détail renvoyé par l'orchestrateur."}</span>
+            <span className="break-words">
+              {run.error || "Aucun détail renvoyé par l'orchestrateur."} « Relancer » reprend le run en gardant les
+              sections déjà rédigées.
+            </span>
+          </Notice>
+        </div>
+      )}
+      {workerDown && (
+        <div className="mb-5">
+          <Notice tone="warn" title="Aucun worker ne traite ce run">
+            Le run reste en attente tant que le worker est arrêté. Il reprendra seul à son redémarrage
+            (<code className="font-mono text-xs">docker compose up -d worker</code>).
+          </Notice>
+        </div>
+      )}
+      {done && run.summary && (run.summary.totals.citations ?? 0) === 0 && (
+        <div className="mb-5">
+          <Notice tone="warn" title="Aucune citation dans cette spécification">
+            L'agent n'a cité aucun fichier : l'archive ne contenait peut-être pas de code lisible (fichiers trop gros,
+            binaires, dossier vide). Vérifiez le dépôt déposé avant de vous fier au texte.
           </Notice>
         </div>
       )}
       {run.status === "cancelled" && (
         <div className="mb-5">
           <Notice tone="warn" title="Run annulé">
-            Les sections déjà rédigées restent consultables.
+            Les sections déjà rédigées restent consultables. « Relancer » reprend le run là où il s'est arrêté.
           </Notice>
         </div>
       )}

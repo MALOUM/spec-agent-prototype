@@ -114,6 +114,12 @@ async def cancel_run(run_id: str, context: FromDishka[AuthContext], runs: FromDi
     return RunOut.of(run, await runs.author_names())
 
 
+@router.post("/runs/{run_id}/retry")
+async def retry_run(run_id: str, context: FromDishka[AuthContext], runs: FromDishka[RunUseCases]) -> RunOut:
+    run = await runs.retry(context.user, run_id)
+    return RunOut.of(run, await runs.author_names())
+
+
 @router.delete("/runs/{run_id}", status_code=204)
 async def delete_run(run_id: str, context: FromDishka[AuthContext], runs: FromDishka[RunUseCases]) -> None:
     await runs.delete(context.user, run_id)

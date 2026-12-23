@@ -121,6 +121,16 @@ Le worker n'appelle que trois alias, `spec-writer`, `spec-indexer` et `spec-revi
 
 Les prompts vivent dans Langfuse, sous l'étiquette `production`. Au démarrage, le worker y publie ses prompts par défaut s'ils manquent. Un run fige les versions qu'il emploie à l'étape `plan` et les note dans les métadonnées de chaque section ; une régénération prend la version courante. Si Langfuse ne répond pas, le worker retombe sur les prompts du code.
 
+Une nouvelle version doit garder toutes les variables attendues par le prompt (`{{language}}` par exemple) : sinon la publication est refusée. L'écran demande confirmation avant la mise en production, et « Revenir à la version N » remet un ancien texte en production sous un nouveau numéro.
+
+### Échecs, reprises et relance
+
+- **Cause lisible.** La tâche qui échoue écrit elle-même la cause en une phrase, avec un conseil (`runs/<run>/error.json`, et une copie dans Redis au cas où le stockage est en panne). L'écran l'affiche à la place de l'identifiant technique renvoyé par Hatchet.
+- **Reprises.** Chaque étape est rejouée trois fois, après 4 s, 16 s puis 60 s : une coupure brève du stockage ou du modèle ne fait pas échouer le run.
+- **Relancer.** Un run échoué ou annulé se relance depuis sa page (`POST /api/v1/runs/{id}/retry`). Le dépôt déjà archivé et les sections déjà rédigées sont gardés ; seules les sections manquantes sont écrites, puis la relecture et l'assemblage sont rejoués.
+- **Worker arrêté.** L'écran Observabilité surveille aussi le worker et Redis, et la page d'un run en cours prévient quand aucun worker n'est connecté.
+- **Base arrêtée.** L'API répond 503 avec un message clair au lieu d'une erreur interne.
+
 ## Commandes
 
 ```bash
@@ -355,12 +365,14 @@ cd frontend && npm ci && npm run lint && npm test && npm run build      # fronte
 | `src/spec_agent/template.py` | Découpage du template |
 | `src/spec_agent/prompts.py` | Prompts par défaut, lecture et publication dans Langfuse |
 | `src/spec_agent/tracing.py` | Tracing : client Langfuse, trace par run, lien avec les appels journalisés par LiteLLM |
+| `src/spec_agent/failures.py` | Cause lisible d'un échec, écrite avec le run |
 | `src/spec_agent/runctx.py` | Contexte d'un run (prompts figés, métadonnées des appels) |
 | `mock_llm/server.py` | Faux modèle pour les tests de câblage |
 | `backend/` | API FastAPI (voir « Application web ») |
 | `frontend/` | Application React (Vite, Tailwind) et configuration nginx |
 | `litellm/config.yaml` | Alias de modèles et journalisation vers Langfuse |
 | `scripts/smoke.py` | Parcours complet par l'API |
+| `.github/workflows/ci.yml` | Contrôles à chaque PR : tests du worker, de l'API et du frontend, puis parcours complet avec le faux modèle |
 
 ## Limites du prototype
 

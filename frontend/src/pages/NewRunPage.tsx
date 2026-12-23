@@ -182,7 +182,7 @@ export function NewRunPage() {
     <>
       <PageHeader
         back={
-          <Link to="/" className="inline-flex items-center gap-1.5 text-muted hover:text-ink">
+          <Link to="/" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
             <ArrowLeft className="size-4" aria-hidden />
             Spécifications
           </Link>
@@ -288,7 +288,7 @@ export function NewRunPage() {
             title="2. Template"
             description="Chaque titre de niveau 2 du template devient une section rédigée par un agent."
             action={
-              <Link to="/templates" className="text-sm font-medium text-accent hover:underline">
+              <Link to="/templates" className="inline-flex min-h-6 items-center text-sm font-medium text-accent hover:underline">
                 Gérer les templates
               </Link>
             }
@@ -359,7 +359,7 @@ export function NewRunPage() {
         {create.isError && <ErrorNotice error={create.error} />}
 
         <div className="flex items-center justify-end gap-3">
-          <Link to="/" className="text-sm font-medium text-muted hover:text-ink">
+          <Link to="/" className="inline-flex min-h-6 items-center text-sm font-medium text-muted hover:text-ink">
             Annuler
           </Link>
           <Button

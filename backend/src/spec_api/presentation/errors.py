@@ -6,6 +6,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from starlette.exceptions import HTTPException
 
 from spec_api.domain import errors
@@ -29,6 +30,36 @@ def error_body(code: str, message: str, details: object | None = None) -> dict[s
     if details is not None:
         body["details"] = details
     return {"error": body}
+
+
+def _database_is_down(exc: BaseException) -> bool:
+    """Connexion refusée, coupée ou base en cours d'arrêt, où que l'erreur soit emballée."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (InterfaceError, OperationalError, ConnectionError)):
+            return True
+        if isinstance(current, DBAPIError) and current.connection_invalidated:
+            return True
+        if type(current).__module__.startswith("asyncpg") and "Connection" in type(current).__name__:
+            return True
+        # Nom d'hôte introuvable ou délai dépassé pendant la connexion : l'erreur sort du pilote
+        # de la base sans être emballée.
+        if isinstance(current, (OSError, TimeoutError)) and _raised_by_database_driver(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _raised_by_database_driver(exc: BaseException) -> bool:
+    frame = exc.__traceback__
+    while frame is not None:
+        filename = frame.tb_frame.f_code.co_filename
+        if "asyncpg" in filename or "sqlalchemy" in filename:
+            return True
+        frame = frame.tb_next
+    return False
 
 
 def install_error_handlers(app: FastAPI) -> None:
@@ -58,5 +89,16 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unexpected(request: Request, exc: Exception) -> JSONResponse:
+        if _database_is_down(exc):
+            log.warning("base de données injoignable", error=type(exc).__name__)
+            return JSONResponse(
+                error_body(
+                    "database_unavailable",
+                    "La base de données ne répond pas. Réessayez dans un instant ; "
+                    "si la panne dure, vérifiez le service postgres.",
+                ),
+                status_code=503,
+                headers={"Retry-After": "5"},
+            )
         log.error("erreur inattendue", exc_info=exc)
         return JSONResponse(error_body("internal", "Erreur interne."), status_code=500)

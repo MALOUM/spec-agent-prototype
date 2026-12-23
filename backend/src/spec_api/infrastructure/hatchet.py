@@ -40,6 +40,11 @@ def task_name(task: Any) -> str:
     return str(getattr(task, "display_name", "") or "").rsplit("-", 1)[0]
 
 
+def _worker_is_active(worker: Any) -> bool:
+    status = str(getattr(getattr(worker, "status", ""), "value", getattr(worker, "status", "")) or "").upper()
+    return status == "ACTIVE"
+
+
 class HatchetWorkflowEngine:
     def __init__(self, *, token: str, token_file: str) -> None:
         self._token = token
@@ -81,6 +86,7 @@ class HatchetWorkflowEngine:
         source_zip_key: str,
         language: str,
         user: str,
+        resume: bool = False,
     ) -> str:
         payload = {
             "run_id": run_id,
@@ -90,6 +96,7 @@ class HatchetWorkflowEngine:
             "source_zip_key": source_zip_key,
             "language": language,
             "user": user,
+            "resume": resume,
         }
         return await self._create(GENERATE_WORKFLOW, payload, {"run_id": run_id})
 
@@ -136,6 +143,14 @@ class HatchetWorkflowEngine:
         return WorkflowState(
             status=_status(details.run.status), tasks=tasks, error=str(details.run.error_message or "")
         )
+
+    async def active_workers(self) -> int:
+        hatchet = await self._hatchet()
+        try:
+            listing = await hatchet.workers.aio_list()
+        except Exception as exc:
+            raise UpstreamError(f"Hatchet ne répond pas : {type(exc).__name__}") from exc
+        return sum(1 for worker in listing or [] if _worker_is_active(worker))
 
     async def cancel(self, workflow_run_id: str) -> None:
         hatchet = await self._hatchet()

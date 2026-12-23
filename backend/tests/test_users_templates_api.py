@@ -106,3 +106,31 @@ async def test_system_status(client: Client) -> None:
     assert body["services"][0]["ok"] is True
     assert body["models"] == ["spec-writer", "spec-indexer"]
     assert body["prompts_enabled"] is True
+
+
+async def test_prompt_guard_and_restore(app, client: Client) -> None:  # type: ignore[no-untyped-def]
+    url = "/api/v1/prompts/spec-section-system/versions"
+    # Une version qui perd une variable attendue ne part pas en production.
+    lost = await client.post(url, json={"text": "Tu rédiges sans préciser la langue."})
+    assert lost.status_code == 422 and "{{language}}" in lost.json()["error"]["message"]
+    assert (await client.get("/api/v1/prompts/spec-section-system")).json()["version"] == 1
+
+    assert (await client.post(url, json={"text": "Rédige en {{language}}, brièvement."})).status_code == 201
+    assert (await client.post(f"{url}/2/restore")).status_code == 409  # déjà en production
+    restored = await client.post(f"{url}/1/restore")
+    assert restored.status_code == 201, restored.text
+    body = restored.json()
+    assert body["version"] == 3 and body["text"] == "Tu rédiges en {{language}}."
+    assert body["commit_message"] == "Retour à la version 1"
+    assert (await client.post(f"{url}/9/restore")).status_code == 404
+
+
+async def test_system_status_lists_worker_and_reports_database_outage(app, client: Client) -> None:  # type: ignore[no-untyped-def]
+    from sqlalchemy.exc import OperationalError
+
+    from spec_api.presentation.errors import _database_is_down
+
+    wrapped = RuntimeError("requête")
+    wrapped.__cause__ = OperationalError("SELECT 1", {}, ConnectionRefusedError("refusé"))
+    assert _database_is_down(wrapped) and _database_is_down(ConnectionRefusedError("refusé"))
+    assert not _database_is_down(ValueError("autre"))

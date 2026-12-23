@@ -139,12 +139,24 @@ class S3ArtifactStore:
             except ClientError as exc:
                 raise UpstreamError("Suppression sur le stockage S3 refusée.") from exc
 
+    async def delete(self, key: str) -> None:
+        try:
+            await self._call(self._client.delete_object, Bucket=self.bucket, Key=key)
+        except ClientError as exc:
+            raise UpstreamError("Suppression sur le stockage S3 refusée.") from exc
+
     async def ping(self) -> None:
         await self._call(self._client.head_bucket, Bucket=self.bucket)
 
 
 def _file_infos(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     return [info for info in archive.infolist() if not info.is_dir()]
+
+
+def _escapes(filename: str) -> bool:
+    """Chemin absolu ou qui remonte au-dessus de la racine de l'archive."""
+    name = filename.replace("\\", "/")
+    return name.startswith("/") or ".." in PurePosixPath(name).parts or (len(name) > 1 and name[1] == ":")
 
 
 def _strip_depth(infos: list[zipfile.ZipInfo]) -> int:
@@ -173,6 +185,12 @@ class ZipRepoArchive:
         total = sum(info.file_size for info in infos)
         if not infos:
             raise InvalidInputError("L'archive est vide.")
+        outside = [info.filename for info in infos if _escapes(info.filename)]
+        if outside:
+            raise InvalidInputError(
+                f"Archive refusée : {len(outside)} fichier(s) sortent du dossier du dépôt "
+                f"(par exemple « {outside[0][:80]} »). Recréez le zip depuis la racine du dépôt."
+            )
         if len(infos) > MAX_ZIP_FILES:
             raise InvalidInputError(f"Trop de fichiers dans l'archive ({len(infos)}).")
         if total > MAX_UNCOMPRESSED_BYTES:

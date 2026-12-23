@@ -78,7 +78,12 @@ export function LinkButton({
 export function ExternalLink({ href, children, className }: { href: string; children: ReactNode; className?: string }) {
   const safe = /^https?:\/\//i.test(href) ? href : "#";
   return (
-    <a href={safe} target="_blank" rel="noopener noreferrer" className={className}>
+    <a
+      href={safe}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cn("inline-flex min-h-6 items-center gap-1", className)}
+    >
       {children}
     </a>
   );
@@ -312,9 +317,12 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
 // -- fenêtre modale ---------------------------------------------------------------
 
 /**
- * Fenêtre modale bâtie sur l'élément natif `<dialog>` : le navigateur gère le piège à focus, la
- * touche Échap et rend le reste de la page inerte.
+ * Fenêtre modale bâtie sur l'élément natif `<dialog>` : le navigateur gère la touche Échap et rend
+ * le reste de la page inerte. Tab boucle dans la fenêtre au lieu de partir vers la barre du navigateur.
  */
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function Dialog({
   open,
   onClose,
@@ -349,6 +357,23 @@ export function Dialog({
       onClose={onClose}
       onClick={(event) => {
         if (event.target === ref.current) onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Tab" || !ref.current) return;
+        const items = [...ref.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+          (item) => item.offsetParent !== null,
+        );
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (!first || !last) return;
+        const current = document.activeElement;
+        if (event.shiftKey && (current === first || !ref.current.contains(current))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (current === last || !ref.current.contains(current))) {
+          event.preventDefault();
+          first.focus();
+        }
       }}
       className={cn(
         "m-auto w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface p-0 text-ink shadow-pop",

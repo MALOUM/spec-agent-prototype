@@ -133,6 +133,26 @@ def short_error(message: str, limit: int = 500) -> str:
     return text[:limit]
 
 
+UNKNOWN_CAUSE = (
+    "La cause de l'échec n'a pas pu être enregistrée. Elle figure dans les journaux du worker "
+    "(docker compose logs worker) et dans Hatchet."
+)
+
+
+def readable_error(message: str) -> str:
+    """Hatchet ne renvoie parfois qu'un identifiant technique : il n'apprend rien à l'utilisateur."""
+    text = short_error(message) if message else ""
+    return UNKNOWN_CAUSE if "__hatchet_error_metadata__" in text else text
+
+
+def recorded_error(record: Any) -> str:
+    """Phrase écrite par le worker au moment de l'échec (`error.json`), avec son conseil."""
+    if not isinstance(record, dict) or not str(record.get("message") or "").strip():
+        return ""
+    parts = [str(record["message"]).strip(), str(record.get("hint") or "").strip()]
+    return " ".join(part for part in parts if part)[:700]
+
+
 def steps_from_state(state: WorkflowState) -> list[Step]:
     by_name = {task.name: task for task in state.tasks}
     steps = initial_steps()
@@ -141,7 +161,7 @@ def steps_from_state(state: WorkflowState) -> list[Step]:
         if task is None:
             continue
         step.state = _STEP_STATES[task.status]
-        step.error = short_error(task.error) if task.error else ""
+        step.error = readable_error(task.error)
         step.started_at = task.started_at
         step.finished_at = task.finished_at
     return steps
@@ -276,9 +296,23 @@ class RunUseCases:
         run.steps = steps_from_state(state)
         run.status = state.status
         if state.status.is_terminal:
-            run.finished_at = self._clock.now()
+            # Heure de fin de la dernière tâche, pas celle où l'écran a été rafraîchi.
+            ended = [task.finished_at for task in state.tasks if task.finished_at]
+            run.finished_at = max(ended) if ended else self._clock.now()
             failed = next((s for s in run.steps if s.state is StepState.FAILED), None)
-            run.error = (failed.error if failed else "") or short_error(state.error)
+            # Un run terminé peut garder la trace d'une tentative ratée puis rejouée.
+            run.error = ""
+            if state.status is RunStatus.FAILED:
+                run.error = (failed.error if failed else "") or readable_error(state.error)
+                told = recorded_error(await self._safe_json(f"{run.prefix}/error.json")) or recorded_error(
+                    await self._activity.failure(run.id)
+                )
+                if told:
+                    run.error = told
+                    if failed:
+                        failed.error = told
+                elif not run.error:
+                    run.error = UNKNOWN_CAUSE
             if state.status is RunStatus.COMPLETED:
                 report = await self._store.get_json(f"{run.prefix}/report.json")
                 if isinstance(report, dict):
@@ -291,6 +325,13 @@ class RunUseCases:
                         "index": report.get("index"),
                     }
         await self._runs.update(run)
+
+    async def _safe_json(self, key: str) -> Any:
+        """Lecture facultative : un stockage en panne ne doit pas empêcher d'afficher le run."""
+        try:
+            return await self._store.get_json(key)
+        except (UpstreamError, NotFoundError):
+            return None
 
     async def _refresh_regenerations(self, run: Run) -> list[Regeneration]:
         regenerations = await self._regenerations.list_for_run(run.id)
@@ -305,7 +346,12 @@ class RunUseCases:
             if state.status.is_terminal:
                 item.finished_at = self._clock.now()
                 errors = [t.error for t in state.tasks if t.error]
-                item.error = short_error(errors[0] if errors else state.error)
+                item.error = readable_error(errors[0] if errors else state.error)
+                if state.status is RunStatus.FAILED:
+                    told = recorded_error(
+                        await self._safe_json(f"{run.prefix}/errors/{item.workflow_run_id}.json")
+                    ) or recorded_error(await self._activity.failure(run.id, item.workflow_run_id))
+                    item.error = told or item.error or UNKNOWN_CAUSE
             await self._regenerations.update(item)
         return regenerations
 
@@ -577,6 +623,38 @@ class RunUseCases:
         for step in run.steps:
             if step.state in (StepState.PENDING, StepState.RUNNING):
                 step.state = StepState.CANCELLED
+        await self._runs.update(run)
+        await self._uow.commit()
+        return run
+
+    async def retry(self, actor: User, run_id: str) -> Run:
+        """Relance un run échoué ou annulé. Les sections déjà rédigées sont gardées par le worker."""
+        run = await self._load(run_id)
+        self._check_owner(actor, run)
+        await self._refresh(run)
+        if run.status not in (RunStatus.FAILED, RunStatus.CANCELLED):
+            raise ConflictError("Seul un run échoué ou annulé peut être relancé.")
+        template_key = f"{run.prefix}/template.md"
+        if not await self._store.exists(template_key):
+            raise ConflictError("Le template de ce run n'existe plus : lancez un nouveau run.")
+        if run.source_zip_key and not await self._store.exists(run.source_zip_key):
+            raise ConflictError("L'archive du dépôt n'existe plus : lancez un nouveau run.")
+        await self._store.delete(f"{run.prefix}/error.json")
+        await self._activity.forget_failure(run.id)
+        run.workflow_run_id = await self._engine.start_generation(
+            run_id=run.id,
+            template_key=template_key,
+            repo=run.repo,
+            ref=run.ref,
+            source_zip_key=run.source_zip_key,
+            language=run.language,
+            user=actor.email,
+            resume=True,
+        )
+        run.status = RunStatus.QUEUED
+        run.error = ""
+        run.finished_at = None
+        run.steps = initial_steps()
         await self._runs.update(run)
         await self._uow.commit()
         return run

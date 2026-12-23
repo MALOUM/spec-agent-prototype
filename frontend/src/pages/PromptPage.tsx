@@ -5,7 +5,7 @@ import { Link, useParams } from "react-router";
 
 import { useUser } from "../auth/AuthContext";
 import { useToast } from "../components/toast";
-import { Badge, Button, Card, CardHeader, ErrorNotice, ExternalLink, Field, Input, Notice, PageHeader, Select, Spinner, Textarea } from "../components/ui";
+import { Badge, Button, Card, CardHeader, Dialog, ErrorNotice, ExternalLink, Field, Input, Notice, PageHeader, Select, Spinner, Textarea } from "../components/ui";
 import { api } from "../lib/api";
 import type { Prompt } from "../lib/types";
 
@@ -20,6 +20,7 @@ function Editor({ prompt, onPickVersion }: { prompt: Prompt; onPickVersion: (ver
   const admin = user.role === "admin";
   const [text, setText] = useState(prompt.text);
   const [message, setMessage] = useState("");
+  const [confirming, setConfirming] = useState(false);
 
   const latest = Math.max(...prompt.versions, prompt.version);
   const inProduction = prompt.labels.includes("production");
@@ -28,8 +29,13 @@ function Editor({ prompt, onPickVersion }: { prompt: Prompt; onPickVersion: (ver
   const unknown = used.filter((variable) => !prompt.variables.includes(variable));
   const dirty = text !== prompt.text;
 
+  // Une ancienne version affichée sans retouche : on la remet en production telle quelle.
+  const restoring = !dirty && !inProduction;
+  const blocked = unknown.length > 0 || missing.length > 0 || !text.trim();
   const publish = useMutation({
-    mutationFn: () => api.publishPrompt(prompt.name, text, message.trim()),
+    mutationFn: () =>
+      restoring ? api.restorePrompt(prompt.name, prompt.version) : api.publishPrompt(prompt.name, text, message.trim()),
+    onSettled: () => setConfirming(false),
     onSuccess: (saved) => {
       toast.success(`Version ${saved.version} publiée en production.`);
       setMessage("");
@@ -41,7 +47,7 @@ function Editor({ prompt, onPickVersion }: { prompt: Prompt; onPickVersion: (ver
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (admin && unknown.length === 0) publish.mutate();
+    if (admin && !blocked && (dirty || restoring)) setConfirming(true);
   }
 
   return (
@@ -93,9 +99,9 @@ function Editor({ prompt, onPickVersion }: { prompt: Prompt; onPickVersion: (ver
             </Notice>
           )}
           {missing.length > 0 && (
-            <Notice tone="warn" title="Variable non utilisée">
+            <Notice tone="bad" title="Variable attendue absente">
               {missing.map((variable) => `{{${variable}}}`).join(", ")} n'apparaît plus dans le texte : l'information
-              correspondante ne sera pas transmise au modèle.
+              correspondante ne serait plus transmise au modèle. Remettez-la pour pouvoir publier.
             </Notice>
           )}
           {publish.isError && <ErrorNotice error={publish.error} />}
@@ -124,10 +130,10 @@ function Editor({ prompt, onPickVersion }: { prompt: Prompt; onPickVersion: (ver
                   variant="primary"
                   className="w-full"
                   loading={publish.isPending}
-                  disabled={(!dirty && inProduction) || unknown.length > 0 || !text.trim()}
+                  disabled={(!dirty && inProduction) || blocked}
                   icon={dirty || inProduction ? <Rocket className="size-4" aria-hidden /> : <Undo2 className="size-4" aria-hidden />}
                 >
-                  {dirty || inProduction ? "Publier en production" : `Republier la version ${prompt.version}`}
+                  {dirty || inProduction ? "Publier en production" : `Revenir à la version ${prompt.version}`}
                 </Button>
                 <p className="text-xs text-muted">
                   Une publication crée une nouvelle version. Les runs en cours gardent la leur ; les suivants et les
@@ -164,6 +170,27 @@ function Editor({ prompt, onPickVersion }: { prompt: Prompt; onPickVersion: (ver
           </div>
         </Card>
       </div>
+      <Dialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        title={restoring ? `Revenir à la version ${prompt.version} ?` : "Publier en production ?"}
+        description="Les prochains runs et les prochaines régénérations utiliseront ce texte dès maintenant."
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setConfirming(false)}>
+              Annuler
+            </Button>
+            <Button variant="primary" loading={publish.isPending} onClick={() => publish.mutate()}>
+              {restoring ? "Remettre en production" : "Publier"}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-muted">
+          Prompt <span className="font-mono text-ink">{prompt.name}</span>. La version actuelle reste dans l'historique :
+          vous pourrez y revenir depuis la liste des versions.
+        </p>
+      </Dialog>
     </form>
   );
 }
@@ -180,7 +207,7 @@ export function PromptPage() {
     <>
       <PageHeader
         back={
-          <Link to="/prompts" className="inline-flex items-center gap-1.5 text-muted hover:text-ink">
+          <Link to="/prompts" className="inline-flex min-h-6 items-center gap-1.5 text-muted hover:text-ink">
             <ArrowLeft className="size-4" aria-hidden />
             Prompts
           </Link>

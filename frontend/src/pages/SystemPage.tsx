@@ -11,6 +11,8 @@ const ROLES: Record<string, string> = {
   hatchet: "Orchestration des étapes et des reprises.",
   litellm: "Passerelle unique vers les modèles : clés, alias, journal des appels.",
   langfuse: "Traces, coûts et versions des prompts.",
+  worker: "Rédige les sections. Sans lui, les runs restent en attente.",
+  redis: "Texte en cours d'écriture et actions de l'agent, affichés en direct.",
 };
 
 export function SystemPage() {

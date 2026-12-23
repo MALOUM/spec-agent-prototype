@@ -54,6 +54,20 @@ def stream_key(run_id: str) -> str:
     return f"spec-agent:run:{run_id}:events"
 
 
+def failure_key(run_id: str, scope: str = "") -> str:
+    return f"spec-agent:run:{run_id}:error:{scope}" if scope else f"spec-agent:run:{run_id}:error"
+
+
+def remember_failure(run_id: str, body: dict, scope: str = "") -> None:
+    """Copie de la cause d'un échec : elle reste lisible quand c'est le stockage S3 qui est en panne."""
+    try:
+        client = _redis()
+        if client is not None:
+            client.set(failure_key(run_id, scope), json.dumps(body, ensure_ascii=False), ex=STREAM_TTL_S)
+    except Exception:  # jamais d'erreur ici : la tâche échoue déjà pour une autre raison
+        pass
+
+
 def configure(url: str, client: Any = None) -> None:
     """Fixe le Redis utilisé (ou un client déjà construit, pour les tests). URL vide : fil coupé."""
     global _client, _client_url, _warned

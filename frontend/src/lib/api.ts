@@ -188,6 +188,7 @@ export const api = {
   createRun: (body: { repo: string; ref: string; zip_key: string; template_id: string; language: string }) =>
     json<Run>("/runs", { method: "POST", body }),
   cancelRun: (id: string) => json<Run>(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  retryRun: (id: string) => json<Run>(`/runs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   deleteRun: (id: string) => empty(`/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
   sections: (id: string) => json<Section[]>(`/runs/${encodeURIComponent(id)}/sections`),
   sectionHistory: (id: string, sectionId: string) =>
@@ -217,6 +218,8 @@ export const api = {
   prompt: (name: string, version?: number) => json<Prompt>(`/prompts/${encodeURIComponent(name)}`, { params: { version } }),
   publishPrompt: (name: string, text: string, commit_message: string) =>
     json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions`, { method: "POST", body: { text, commit_message } }),
+  restorePrompt: (name: string, version: number) =>
+    json<Prompt>(`/prompts/${encodeURIComponent(name)}/versions/${version}/restore`, { method: "POST" }),
 
   // -- système
   systemStatus: () => json<SystemStatus>("/system/status"),
