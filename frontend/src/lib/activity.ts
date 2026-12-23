@@ -2,7 +2,7 @@
 // et réduits ici en un état affichable. Fonctions pures, sans dépendance au navigateur.
 
 export interface ActivityEvent {
-  kind: "scope_start" | "scope_end" | "text" | "tool_start" | "tool_end" | "status" | string;
+  kind: "scope_start" | "scope_end" | "text" | "tool_start" | "tool_end" | "status" | "reset" | string;
   scope: string;
   ts?: number;
   step?: string;
@@ -102,6 +102,17 @@ export function reduceActivity(state: ActivityState, events: ActivityEvent[]): A
 
   for (const event of events) {
     if (!event || typeof event.scope !== "string" || !event.scope) continue;
+    if (event.kind === "reset") {
+      // Run relancé : les fils en échec ou interrompus de la tentative précédente disparaissent,
+      // ceux des sections déjà rédigées (et les tours de chat) restent.
+      for (const id of [...order]) {
+        if (scopes[id]?.state === "done" || id.startsWith(CHAT_PREFIX)) continue;
+        delete scopes[id];
+        order.splice(order.indexOf(id), 1);
+        touched.delete(id);
+      }
+      continue;
+    }
     const scope = open(event.scope);
     const at = typeof event.ts === "number" ? event.ts * 1000 : null;
     scope.startedAt ??= at;

@@ -8,7 +8,8 @@ s'écrit et les actions de l'agent (fichier lu, recherche, contrôle, correction
 - `scope_start` / `scope_end` : début et fin d'un fil (une section, la préparation, la relecture) ;
 - `text` : fragment de texte écrit par le modèle ;
 - `tool_start` / `tool_end` : appel d'un outil de lecture du dépôt ;
-- `status` : étape intermédiaire décrite en une phrase.
+- `status` : étape intermédiaire décrite en une phrase ;
+- `reset` : run relancé, l'écran oublie les fils en échec ou interrompus de la tentative précédente.
 
 `scope` range l'événement : identifiant de la section pendant sa rédaction, `prep` avant,
 `review` pendant la relecture. Ce module ne doit jamais faire échouer une tâche : sans Redis
