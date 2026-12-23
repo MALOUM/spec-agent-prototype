@@ -10,8 +10,9 @@ from __future__ import annotations
 from .errors import InvalidInputError
 
 SPECIFICATIONS = "specifications"
+QA = "qa"
 
-APP_IDS: tuple[str, ...] = (SPECIFICATIONS,)
+APP_IDS: tuple[str, ...] = (SPECIFICATIONS, QA)
 
 
 def normalize_apps(apps: list[str] | tuple[str, ...]) -> tuple[str, ...]:

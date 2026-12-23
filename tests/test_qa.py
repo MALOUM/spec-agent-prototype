@@ -1,0 +1,385 @@
+"""Agent QA : documents, recherche, Gherkin, puis les deux étapes de bout en bout sur le faux modèle."""
+
+import importlib.util
+import json
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import fakeredis
+import numpy as np
+import pytest
+
+from spec_agent import live, qa, qa_docs, qa_gherkin, qa_rag
+from spec_agent.config import load_settings
+
+ROOT = Path(__file__).resolve().parents[1]
+
+SPEC = """# Portail client
+
+Document de spécification du portail.
+
+## Connexion
+
+L'utilisateur se connecte avec son adresse électronique et son mot de passe. Le mot de passe compte
+au moins 12 caractères. Après 5 échecs en 15 minutes, le compte est bloqué pendant 15 minutes.
+
+### Session
+
+La session expire après 120 minutes d'inactivité.
+
+## Virements
+
+Un virement est plafonné à 3 000 euros par jour. Au-delà, la demande est refusée avec le message
+« Plafond dépassé ».
+
+## Historique
+
+Ce chapitre retrace l'histoire du projet.
+"""
+
+CONTEXT = """# Politique de sécurité
+
+## Mots de passe
+
+Le mot de passe doit contenir une majuscule, un chiffre et un caractère spécial. Le blocage du compte
+après échecs est levé par un administrateur ou automatiquement après 15 minutes.
+
+## Plafonds
+
+Le plafond de virement des comptes professionnels est de 10 000 euros par jour.
+"""
+
+
+class MemoryStorage:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def ensure_bucket(self):
+        pass
+
+    def put_bytes(self, key, data, content_type=""):
+        self.objects[key] = data
+
+    def put_text(self, key, text, content_type=""):
+        self.objects[key] = text.encode()
+
+    def put_json(self, key, obj):
+        self.objects[key] = json.dumps(obj, ensure_ascii=False).encode()
+
+    def get_bytes(self, key):
+        return self.objects[key]
+
+    def get_text(self, key):
+        return self.objects[key].decode()
+
+    def get_json(self, key):
+        return json.loads(self.objects[key])
+
+    def exists(self, key):
+        return key in self.objects
+
+
+# -- documents ------------------------------------------------------------------
+
+
+def test_sections_follow_the_main_heading_level_and_skip_code_fences():
+    sections = qa_docs.split_sections(SPEC + "\n## Annexe\n```\n## pas un titre\n```\n")
+    assert [s.id for s in sections] == ["connexion", "virements", "historique", "annexe"]
+    assert "### Session" in sections[0].text and "## pas un titre" in sections[3].text
+
+
+def test_document_without_headings_is_cut_by_size():
+    text = "\n\n".join(f"Paragraphe {n} " + "mot " * 300 for n in range(12))
+    sections = qa_docs.split_sections(text)
+    assert len(sections) > 1 and sections[0].title == "Partie 1"
+    assert all(len(s.text) <= qa_docs.FALLBACK_SECTION_CHARS for s in sections)
+
+
+def test_chunks_keep_their_heading_path():
+    sections = qa_docs.split_sections(SPEC)
+    chunks = qa_docs.chunk_document("d1", "spec.md", "spec", sections)
+    long_section = qa_docs.DocSection("s", 0, "Règles", "### Détail\n\n" + "phrase utile. " * 200)
+    pieces = qa_docs.chunk_section("d1", "spec.md", "spec", long_section)
+    assert len(pieces) > 1 and all(p.path == "Règles > Détail" and len(p.text) <= qa_docs.CHUNK_CHARS for p in pieces)
+    assert chunks[0].searchable.startswith("spec.md > Connexion\n")
+    assert len({c.id for c in chunks}) == len(chunks)
+
+
+def test_unreadable_documents_are_refused_with_a_clear_message():
+    with pytest.raises(qa_docs.DocumentError, match="vide"):
+        qa_docs.to_markdown("vide.md", b"  \n")
+    with pytest.raises(qa_docs.DocumentError, match="Format non pris en charge"):
+        qa_docs.to_markdown("tableau.xlsx", b"x" * 100)
+    with pytest.raises(qa_docs.DocumentError, match="PDF illisible"):
+        qa_docs.to_markdown("faux.pdf", b"pas un pdf" * 10)
+
+
+def test_docx_headings_and_tables_become_markdown(tmp_path):
+    import docx
+
+    document = docx.Document()
+    document.add_heading("Paiement", level=1)
+    document.add_paragraph("Le paiement est refusé au-delà de 500 euros.")
+    table = document.add_table(rows=2, cols=2)
+    table.rows[0].cells[0].text, table.rows[0].cells[1].text = "Carte", "Plafond"
+    table.rows[1].cells[0].text, table.rows[1].cells[1].text = "Bleue", "500"
+    path = tmp_path / "spec.docx"
+    document.save(path)
+    markdown = qa_docs.to_markdown("spec.docx", path.read_bytes())
+    assert "# Paiement" in markdown and "| Carte | Plafond |" in markdown and "| Bleue | 500 |" in markdown
+
+
+# -- recherche ------------------------------------------------------------------
+
+
+def _index(with_vectors=False):
+    chunks = qa_docs.chunk_document("spec", "spec.md", "spec", qa_docs.split_sections(SPEC))
+    chunks += qa_docs.chunk_document("ctx", "securite.md", "context", qa_docs.split_sections(CONTEXT))
+    index = qa_rag.RagIndex(chunks=chunks)
+    if with_vectors:
+        vectors = np.zeros((len(chunks), 4), dtype=np.float32)
+        vectors[:, 0] = 1.0
+        vectors[-1] = [0.0, 1.0, 0.0, 0.0]  # seul le dernier passage (plafonds pro) ressemble à la requête
+        index.embeddings = vectors
+    return index
+
+
+def test_bm25_ranks_the_passage_with_the_query_terms_first():
+    index = _index()
+    best = index.search(None, ["virement plafonné, demande refusée"])[0][0]
+    assert "plafonné à 3 000 euros" in index.chunks[best].text
+    only_context = index.search(None, ["plafond virement euros"], allowed=index.positions(roles=("context",)))
+    assert index.chunks[only_context[0][0]].filename == "securite.md"
+    assert qa_rag.tokenize("L'été à Zürich, c'est d'accord") == ["ete", "zurich", "accord"]
+
+
+def test_rrf_rewards_agreement_between_rankings():
+    fused = qa_rag.rrf([[1, 2, 3], [2, 1, 4], [2, 5]])
+    assert [item for item, _ in fused][:2] == [2, 1]
+
+
+def test_hybrid_search_adds_the_vector_ranking():
+    index = _index(with_vectors=True)
+    query = np.array([[0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+    lexical = [position for position, _ in _index().search(None, ["blocage du compte"])]
+    hybrid = [position for position, _ in index.search(None, ["blocage du compte"], query_vectors=query)]
+    last = len(index.chunks) - 1
+    assert index.mode == "hybride" and last in hybrid and last not in lexical
+
+
+def test_index_is_stored_and_embeddings_are_reused(monkeypatch):
+    settings = load_settings()
+    settings = type(settings)(**{**settings.__dict__, "embedding_model": "openai/embed"})
+    calls = []
+
+    def fake_embed(_settings, texts):
+        calls.append(len(texts))
+        return np.ones((len(texts), 3), dtype=np.float32)
+
+    monkeypatch.setattr(qa_rag, "embed_texts", fake_embed)
+    storage = MemoryStorage()
+    chunks = _index().chunks
+    built = qa_rag.build_index(settings, storage, "qa/c1", chunks[:-1])
+    assert built.mode == "hybride" and calls == [len(chunks) - 1]
+    qa_rag.build_index(settings, storage, "qa/c1", chunks)
+    assert calls == [len(chunks) - 1, 1]  # seul le nouveau passage est calculé
+    loaded = qa_rag.load_index(storage, "qa/c1")
+    assert loaded.mode == "hybride" and len(loaded.chunks) == len(chunks) and loaded.embeddings.shape == (len(chunks), 3)
+
+
+def test_search_stays_lexical_when_embeddings_fail(monkeypatch):
+    settings = load_settings()
+    settings = type(settings)(**{**settings.__dict__, "embedding_model": "openai/embed"})
+    monkeypatch.setattr(qa_rag, "embed_texts", lambda *_: (_ for _ in ()).throw(RuntimeError("clé refusée")))
+    index = qa_rag.build_index(settings, MemoryStorage(), "qa/c1", _index().chunks)
+    assert index.mode == "lexicale" and "clé refusée" in index.embedding_error
+
+
+def test_rerank_keeps_useful_passages_and_survives_a_bad_answer(monkeypatch):
+    index = _index()
+    requirement = {"id": "EX-001", "title": "Plafond", "statement": "Le virement est plafonné."}
+    answers = iter(['{"passages": [{"n": 0, "note": 1}, {"n": 1, "note": 3}, {"n": 2, "note": 2}]}', "pas du JSON"])
+    monkeypatch.setattr(qa_rag, "_complete", lambda *a, **k: (next(answers), {"inputTokens": 1}))
+    assert qa_rag.rerank(load_settings(), requirement, index, [0, 1, 2], 8, {}) == [1, 2]
+    assert qa_rag.rerank(load_settings(), requirement, index, [0, 1, 2], 2, {}) == [0, 1]
+
+
+# -- Gherkin --------------------------------------------------------------------
+
+FEATURE = """```gherkin
+Feature: EX-001 - Connexion
+
+  @C1 @P1 @nominal
+  Scenario: Connexion réussie
+    Given un compte actif "a@exemple.fr"
+    When il se connecte avec le bon mot de passe
+    Then le tableau de bord s'affiche
+
+  @C2 @limite
+  Scenario Outline: Longueur du mot de passe
+    Given un mot de passe de <n> caractères
+    When il est saisi
+    Then la réponse est "<r>"
+    Examples:
+      | n | r |
+      | 11 | refus |
+
+  @C3
+  Scenario: Incomplet
+    Given rien d'autre
+```"""
+
+
+def test_feature_is_parsed_and_rewritten_canonically():
+    feature = qa_gherkin.parse_feature(FEATURE)
+    assert feature.name == "EX-001 - Connexion" and [s.name for s in feature.scenarios][0] == "Connexion réussie"
+    outline = feature.scenarios[1]
+    assert outline.outline and "    | n  | r     |\n    | 11 | refus |" in outline.gherkin
+    assert feature.scenarios[2].problems and not feature.scenarios[0].problems
+
+
+def test_scenarios_split_service_tags_from_jira_tags():
+    feature = qa_gherkin.parse_feature(FEATURE)
+    scenarios = qa.scenarios_from(feature, "EX-001", {"C1", "C2"}, {"P1"})
+    first = scenarios[0]
+    assert first["id"] == "EX-001-T01" and first["coverage"] == ["C1"] and first["sources"] == ["P1"]
+    assert first["tags"] == ["@nominal"] and first["gherkin"].startswith("@nominal\nScenario: Connexion réussie")
+    assert scenarios[2]["coverage"] == [] and scenarios[2]["gherkin"].startswith("Scenario: Incomplet")
+    points = [{"id": "C1"}, {"id": "C2"}, {"id": "C3"}]
+    assert qa.coverage_of(points, scenarios) == {"total": 3, "covered": 2, "missing": ["C3"]}
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("", "vide"),
+        ("Scenario: t\n  Given a", "il manque une étape When"),
+        ("du texte libre", "exactement un scénario"),
+        ("Scenario: t\n  Given a\n  Whenn b\n  Then c", "n'est pas attendu ici"),
+        ("Feature: x\nScenario: t\n  Given a\n  When b\n  Then c", "un seul scénario"),
+        ("Scenario Outline: t\n  Given <a>\n  When b\n  Then c", "tableau Examples"),
+    ],
+)
+def test_hand_written_scenario_is_refused_with_its_reason(text, reason):
+    with pytest.raises(qa_gherkin.GherkinError, match=reason):
+        qa_gherkin.parse_scenario(text)
+
+
+def test_feature_file_reassembles_scenarios():
+    scenario = qa_gherkin.parse_scenario("@nominal\nScenario: t\n Given a\n When b\n Then c")
+    text = qa_gherkin.feature_file("EX-001 - T", "Le système…", ["@EX-001"], "Given un contexte", [scenario.gherkin])
+    assert text.startswith("@EX-001\nFeature: EX-001 - T\n  Le système…\n\n  Background:\n    Given un contexte\n\n  @nominal\n")
+    assert [s.name for s in qa_gherkin.parse_feature(text).scenarios] == ["t"]
+
+
+def test_gherkin_module_is_identical_in_the_api():
+    """L'API valide les scénarios modifiés à la main avec la même grammaire, sans importer le worker."""
+    worker = (ROOT / "src" / "spec_agent" / "qa_gherkin.py").read_text(encoding="utf-8")
+    api = (ROOT / "backend" / "src" / "spec_api" / "domain" / "gherkin.py").read_text(encoding="utf-8")
+    assert worker == api
+
+
+# -- les deux étapes, sur le faux modèle -------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def mock_llm():
+    spec = importlib.util.spec_from_file_location("mock_llm_server", ROOT / "mock_llm" / "server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.STREAM_DELAY = 0
+    server = ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1"
+    server.shutdown()
+
+
+@pytest.fixture
+def campaign(mock_llm, monkeypatch):
+    monkeypatch.setenv("LLM_MODEL", "openai/mock")
+    monkeypatch.setenv("LLM_MODEL_INDEX", "openai/mock")
+    monkeypatch.setenv("LLM_API_BASE", mock_llm)
+    monkeypatch.setenv("LLM_API_KEY", "mock")
+    monkeypatch.setenv("EMBEDDING_MODEL", "openai/mock-embed")
+    monkeypatch.setenv("PROMPT_CACHE", "false")
+    storage = MemoryStorage()
+    storage.put_text("qa/c1/documents/spec/original.md", SPEC)
+    storage.put_text("qa/c1/documents/ctx/original.md", CONTEXT)
+    documents = [
+        {"id": "spec", "key": "qa/c1/documents/spec/original.md", "filename": "spec.md", "role": "spec"},
+        {"id": "ctx", "key": "qa/c1/documents/ctx/original.md", "filename": "securite.md", "role": "context"},
+    ]
+    redis = fakeredis.FakeRedis(decode_responses=True)
+    live.configure("redis://test", redis)
+    yield load_settings(), storage, documents, redis
+    live.configure("")
+
+
+def _events(redis):
+    return [json.loads(fields["e"]) for _, fields in redis.xrange(live.stream_key("c1"))]
+
+
+def test_step_one_extracts_numbered_requirements_with_their_source(campaign):
+    settings, storage, documents, redis = campaign
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    data = storage.get_json("qa/c1/requirements.json")
+    ids = [r["id"] for r in data["requirements"]]
+    assert summary["requirements"] == len(ids) == 6 and ids[0] == "EX-001" and ids[-1] == "EX-006"
+    first = data["requirements"][0]
+    assert first["source"]["section_id"] == "connexion" and first["source"]["quote_found"] is True
+    assert first["type"] == "fonctionnelle" and first["criteria"] == ["Critère simulé."] and first["refined"] is False
+    kinds = [event["kind"] for event in _events(redis)]
+    assert kinds[0] == "scope_start" and kinds[-1] == "scope_end" and "status" in kinds
+    assert storage.get_json("qa/c1/index/chunks.json")["mode"] == "hybride"
+
+
+def test_context_documents_refine_requirements_and_keep_the_original(campaign):
+    settings, storage, documents, _ = campaign
+    qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    before = storage.get_json("qa/c1/requirements.json")["requirements"]
+    summary = qa.refine_requirements(settings, storage, "c1", documents, "")
+    after = storage.get_json("qa/c1/requirements.json")
+    refined = [r for r in after["requirements"] if r["refined"]]
+    assert summary["refined"] == len(refined) >= 1 and after["version"] == 2
+    one = refined[0]
+    original = next(r for r in before if r["id"] == one["id"])
+    assert one["refinement"]["original"]["statement"] == original["statement"] != one["statement"]
+    assert one["refinement"]["sources"][0]["filename"] == "securite.md"
+    assert [r["id"] for r in after["requirements"]] == [r["id"] for r in before]
+
+
+def test_refining_without_context_document_is_refused(campaign):
+    settings, storage, documents, _ = campaign
+    qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    with pytest.raises(qa_docs.DocumentError, match="Aucun document de contexte"):
+        qa.refine_requirements(settings, storage, "c1", documents[:1], "")
+
+
+def test_step_two_writes_tests_until_every_point_is_covered(campaign):
+    settings, storage, documents, redis = campaign
+    qa.extract_requirements(settings, storage, "c1", documents, "français")
+    result = qa.generate_tests(settings, storage, "c1", ["EX-003", "EX-001"], "français", "Insister sur les limites.")
+    assert [item["requirement_id"] for item in result["requirements"]] == ["EX-003", "EX-001"]
+    tests = storage.get_json("qa/c1/tests/EX-003.json")
+    # Le faux modèle oublie C3 au premier passage : le contrôle le fait ajouter.
+    assert tests["coverage"] == {"total": 3, "covered": 3, "missing": []} and tests["corrections"] == 1
+    assert [s["id"] for s in tests["scenarios"]] == ["EX-003-T01", "EX-003-T02", "EX-003-T03"]
+    assert tests["scenarios"][1]["outline"] and tests["scenarios"][2]["hypothesis"]
+    assert all(s["gherkin"].splitlines()[0].startswith("@") and "@C" not in s["gherkin"] for s in tests["scenarios"])
+    assert tests["passages"] and tests["scenarios"][0]["sources"] == ["P1"]
+    assert tests["retrieval"]["mode"] == "hybride" and len(tests["retrieval"]["queries"]) == 3
+    assert tests["version"] == 1 and tests["hypotheses"]
+    for scenario in tests["scenarios"]:
+        qa_gherkin.parse_scenario(scenario["gherkin"])
+    scopes = {event["scope"] for event in _events(redis)}
+    assert {"EX-001", "EX-003"} <= scopes
+    again = qa.generate_tests(settings, storage, "c1", ["EX-003"], "", "")
+    assert again["scenarios"] == 3 and storage.get_json("qa/c1/tests/EX-003.json")["version"] == 2
+
+
+def test_unknown_requirement_is_refused(campaign):
+    settings, storage, documents, _ = campaign
+    qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    with pytest.raises(KeyError, match="EX-999"):
+        qa.generate_tests(settings, storage, "c1", ["EX-999"], "", "")

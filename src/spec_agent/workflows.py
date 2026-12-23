@@ -4,6 +4,7 @@
   -> review -> assemble
 - `write-section` : tâche unitaire, un agent Strands par appel, rejouable seule
 - `regenerate-section` : boucle humaine, réécrit une section avec le retour du relecteur
+- `qa-extract`, `qa-refine`, `qa-generate` : agent QA (exigences, affinage, cas de test)
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from datetime import timedelta
 from hatchet_sdk import Context, Hatchet, NonRetryableError
 from pydantic import BaseModel
 
-from . import chat, failures, live, pipeline, tracing
+from . import chat, failures, live, pipeline, qa, tracing
 from .config import load_settings
 from .repo import RepoError
 from .storage import Storage, run_prefix
@@ -275,4 +276,112 @@ def chat_turn(input: ChatInput, ctx: Context) -> dict:
     return {"status": reply["status"], "changed_sections": reply["changed_sections"]}
 
 
-WORKFLOWS = [generate_spec, write_section, regenerate_section, chat_turn]
+# -- Agent QA -------------------------------------------------------------------
+
+
+class QaDocument(BaseModel):
+    id: str
+    key: str
+    filename: str
+    role: str
+
+
+class QaExtractInput(BaseModel):
+    campaign_id: str
+    documents: list[QaDocument]
+    language: str = ""
+    user: str = ""
+
+
+class QaRefineInput(BaseModel):
+    campaign_id: str
+    operation_id: str
+    documents: list[QaDocument]
+    language: str = ""
+    user: str = ""
+
+
+class QaGenerateInput(BaseModel):
+    campaign_id: str
+    operation_id: str
+    requirement_ids: list[str]
+    language: str = ""
+    instructions: str = ""
+    user: str = ""
+
+
+def _qa_guard(call):
+    """Un document illisible ou une exigence inconnue ne se répare pas en rejouant la tâche."""
+    try:
+        return call()
+    except (qa.DocumentError, KeyError) as exc:
+        raise NonRetryableError(str(exc)) from exc
+
+
+@hatchet.task(name="qa-extract", input_validator=QaExtractInput, execution_timeout=timedelta(minutes=45), **RETRY)
+def qa_extract(input: QaExtractInput, ctx: Context) -> dict:
+    """Agent QA, étape 1 : relève les exigences de la spécification, affinées si un contexte est joint."""
+    settings, storage = _deps()
+    documents = [document.model_dump() for document in input.documents]
+    with (
+        qa.reported(input.campaign_id, "exigences"),
+        tracing.task(
+            input.campaign_id, "exigences", user=input.user,
+            trace_key=f"{input.campaign_id}:qa-extract",
+            trace_name=f"qa exigences {input.campaign_id}",
+            input={"documents": [document["filename"] for document in documents]},
+        ),
+    ):
+        storage.ensure_bucket()
+        summary = _qa_guard(lambda: qa.extract_requirements(settings, storage, input.campaign_id, documents, input.language))
+        if any(document["role"] == "context" for document in documents):
+            summary = _qa_guard(lambda: qa.refine_requirements(settings, storage, input.campaign_id, documents, input.language))
+        tracing.annotate(output=summary)
+    ctx.log(f"Exigences : {summary}")
+    return summary
+
+
+@hatchet.task(name="qa-refine", input_validator=QaRefineInput, execution_timeout=timedelta(minutes=45), **RETRY)
+def qa_refine(input: QaRefineInput, ctx: Context) -> dict:
+    """Agent QA : affine les exigences avec les documents de contexte ajoutés après coup."""
+    settings, storage = _deps()
+    documents = [document.model_dump() for document in input.documents]
+    with (
+        qa.reported(input.campaign_id, "affinage", scope=input.operation_id),
+        tracing.task(
+            input.campaign_id, "affinage", user=input.user,
+            trace_key=f"{input.campaign_id}:qa-refine:{input.operation_id}",
+            trace_name=f"qa affinage {input.campaign_id}",
+            input={"documents": [document["filename"] for document in documents if document["role"] == "context"]},
+        ),
+    ):
+        summary = _qa_guard(lambda: qa.refine_requirements(settings, storage, input.campaign_id, documents, input.language))
+        tracing.annotate(output=summary)
+    ctx.log(f"Affinage : {summary}")
+    return summary
+
+
+@hatchet.task(name="qa-generate", input_validator=QaGenerateInput, execution_timeout=timedelta(minutes=45), **RETRY)
+def qa_generate(input: QaGenerateInput, ctx: Context) -> dict:
+    """Agent QA, étape 2 : écrit les cas de test Gherkin des exigences choisies."""
+    settings, storage = _deps()
+    with (
+        qa.reported(input.campaign_id, "cas de test", scope=input.operation_id),
+        tracing.task(
+            input.campaign_id, "cas de test", user=input.user,
+            trace_key=f"{input.campaign_id}:qa-generate:{input.operation_id}",
+            trace_name=f"qa cas de test {input.campaign_id}",
+            input={"exigences": input.requirement_ids, "consignes": input.instructions},
+        ),
+    ):
+        result = _qa_guard(
+            lambda: qa.generate_tests(
+                settings, storage, input.campaign_id, input.requirement_ids, input.language, input.instructions
+            )
+        )
+        tracing.annotate(output=result)
+    ctx.log(f"Cas de test : {result}")
+    return result
+
+
+WORKFLOWS = [generate_spec, write_section, regenerate_section, chat_turn, qa_extract, qa_refine, qa_generate]

@@ -58,6 +58,16 @@ class Settings(BaseSettings):
     litellm_public_url: str = "http://localhost:4000"
     s3_console_public_url: str = "http://localhost:9001"
 
+    # Agent QA : taille maximale d'un document chargé (spécification, document de contexte).
+    max_document_mb: int = 25
+    # Jira : adresse du site (liens vers les tickets) et projet proposé par défaut.
+    jira_base_url: str = ""
+    jira_project_key: str = ""
+    # Xray Cloud : clé d'API créée dans Jira (Applications > Xray > Clés d'API).
+    xray_base_url: str = "https://xray.cloud.getxray.app"
+    xray_client_id: str = ""
+    xray_client_secret: str = ""
+
     @property
     def langfuse_enabled(self) -> bool:
         return bool(self.langfuse_host and self.langfuse_public_key and self.langfuse_secret_key)

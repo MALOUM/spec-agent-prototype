@@ -25,6 +25,8 @@ from spec_api.application.ports import (
     ModelCatalog,
     PasswordHasher,
     PromptRegistry,
+    QaCampaignRepository,
+    QaOperationRepository,
     RegenerationRepository,
     RepoArchive,
     RunRepository,
@@ -35,14 +37,18 @@ from spec_api.application.ports import (
     UnitOfWork,
     UserRepository,
     WorkflowEngine,
+    XrayGateway,
 )
 from spec_api.application.prompts import PromptUseCases
+from spec_api.application.qa import QaUseCases
 from spec_api.application.runs import RunUseCases
 from spec_api.application.system import SystemUseCases
 from spec_api.application.templates import TemplateUseCases
 from spec_api.application.users import UserUseCases
 from spec_api.infrastructure.activity import RedisActivityFeed
 from spec_api.infrastructure.db.repositories import (
+    SqlQaCampaignRepository,
+    SqlQaOperationRepository,
     SqlRegenerationRepository,
     SqlRunRepository,
     SqlSessionRepository,
@@ -69,6 +75,7 @@ from spec_api.infrastructure.security import (
     SystemClock,
 )
 from spec_api.infrastructure.settings import Settings
+from spec_api.infrastructure.xray import XrayCloudClient
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -95,6 +102,8 @@ class DatabaseProvider(Provider):
     templates = provide(SqlTemplateRepository, provides=TemplateRepository, scope=Scope.REQUEST)
     runs = provide(SqlRunRepository, provides=RunRepository, scope=Scope.REQUEST)
     regenerations = provide(SqlRegenerationRepository, provides=RegenerationRepository, scope=Scope.REQUEST)
+    qa_campaigns = provide(SqlQaCampaignRepository, provides=QaCampaignRepository, scope=Scope.REQUEST)
+    qa_operations = provide(SqlQaOperationRepository, provides=QaOperationRepository, scope=Scope.REQUEST)
 
 
 class SecurityProvider(Provider):
@@ -176,6 +185,16 @@ class GatewayProvider(Provider):
         return LiteLLMCatalog(http, settings.litellm_base_url, settings.litellm_api_key)
 
     @provide
+    def xray(self, http: httpx.AsyncClient, settings: Settings) -> XrayGateway:
+        return XrayCloudClient(
+            http,
+            base_url=settings.xray_base_url,
+            client_id=settings.xray_client_id,
+            client_secret=settings.xray_client_secret,
+            jira_base_url=settings.jira_base_url,
+        )
+
+    @provide
     def probes(
         self,
         db: AsyncEngine,
@@ -218,6 +237,7 @@ class UseCaseProvider(Provider):
     users = provide(UserUseCases)
     templates = provide(TemplateUseCases)
     runs = provide(RunUseCases)
+    qa = provide(QaUseCases)
     prompts = provide(PromptUseCases)
     system = provide(SystemUseCases)
 

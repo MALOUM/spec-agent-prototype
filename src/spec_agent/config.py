@@ -53,6 +53,8 @@ class Settings:
     # de « non »), donc "low" et non "none".
     review_reasoning_citations: str = "low"
     review_reasoning_coherence: str = "low"
+    # Agent QA : modèle d'embeddings de la recherche dans les documents (vide : recherche lexicale seule).
+    embedding_model: str = ""
 
     def label_of(self, model: str) -> str:
         """Vrai modèle derrière un alias du proxy, pour les traces."""
@@ -99,6 +101,7 @@ def load_settings() -> Settings:
         llm_model_review_label=_env("LLM_MODEL_REVIEW_LABEL"),
         review_reasoning_citations=_env("REVIEW_REASONING_CITATIONS", "low").lower(),
         review_reasoning_coherence=_env("REVIEW_REASONING_COHERENCE", "low").lower(),
+        embedding_model=_env("EMBEDDING_MODEL"),
     )
 
 

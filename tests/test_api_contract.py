@@ -41,3 +41,13 @@ def test_workflow_contract_matches_the_api_adapter():
     for field in ("run_id", "template_key", "repo", "ref", "source_zip_key", "language", "section_id", "feedback",
                   "turn_id", "message", "author"):
         assert f'"{field}"' in source and f"    {field}: str" in workflows
+
+
+def test_qa_workflow_contract_matches_the_api_adapter():
+    """Agent QA : mêmes noms de tâches et mêmes champs des deux côtés."""
+    source = (BACKEND_SRC / "spec_api" / "infrastructure" / "hatchet.py").read_text(encoding="utf-8")
+    workflows = (Path(__file__).resolve().parents[1] / "src" / "spec_agent" / "workflows.py").read_text("utf-8")
+    for name in ("qa-extract", "qa-refine", "qa-generate"):
+        assert f'"{name}"' in source and f'name="{name}"' in workflows
+    for field in ("campaign_id", "operation_id", "documents", "requirement_ids", "instructions"):
+        assert f'"{field}"' in source and f"    {field}: " in workflows

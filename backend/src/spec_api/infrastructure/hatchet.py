@@ -17,6 +17,9 @@ from spec_api.domain.runs import RunStatus
 GENERATE_WORKFLOW = "generate-spec"
 REGENERATE_WORKFLOW = "regenerate-section"
 CHAT_WORKFLOW = "chat-turn"
+QA_EXTRACT_WORKFLOW = "qa-extract"
+QA_REFINE_WORKFLOW = "qa-refine"
+QA_GENERATE_WORKFLOW = "qa-generate"
 
 _STATUSES = {
     "QUEUED": RunStatus.QUEUED,
@@ -123,6 +126,50 @@ class HatchetWorkflowEngine:
             "user": user,
         }
         return await self._create(CHAT_WORKFLOW, payload, {"run_id": run_id, "turn_id": turn_id})
+
+    async def start_qa_extract(
+        self, *, campaign_id: str, documents: list[dict[str, str]], language: str, user: str
+    ) -> str:
+        payload = {"campaign_id": campaign_id, "documents": documents, "language": language, "user": user}
+        return await self._create(QA_EXTRACT_WORKFLOW, payload, {"campaign_id": campaign_id})
+
+    async def start_qa_refine(
+        self,
+        *,
+        campaign_id: str,
+        operation_id: str,
+        documents: list[dict[str, str]],
+        language: str,
+        user: str,
+    ) -> str:
+        payload = {
+            "campaign_id": campaign_id,
+            "operation_id": operation_id,
+            "documents": documents,
+            "language": language,
+            "user": user,
+        }
+        return await self._create(QA_REFINE_WORKFLOW, payload, {"campaign_id": campaign_id})
+
+    async def start_qa_generate(
+        self,
+        *,
+        campaign_id: str,
+        operation_id: str,
+        requirement_ids: list[str],
+        language: str,
+        instructions: str,
+        user: str,
+    ) -> str:
+        payload = {
+            "campaign_id": campaign_id,
+            "operation_id": operation_id,
+            "requirement_ids": requirement_ids,
+            "language": language,
+            "instructions": instructions,
+            "user": user,
+        }
+        return await self._create(QA_GENERATE_WORKFLOW, payload, {"campaign_id": campaign_id})
 
     async def get_state(self, workflow_run_id: str) -> WorkflowState:
         hatchet = await self._hatchet()

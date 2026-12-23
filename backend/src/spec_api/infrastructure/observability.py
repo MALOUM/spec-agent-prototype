@@ -19,6 +19,9 @@ DURATION = Histogram("spec_api_http_request_duration_seconds", "Durée des requ�
 RUNS_CREATED = Counter("spec_api_runs_created_total", "Runs lancés", ["source"])
 REGENERATIONS = Counter("spec_api_regenerations_total", "Sections régénérées")
 CHAT_TURNS = Counter("spec_api_chat_turns_total", "Messages envoyés à l'agent orchestrateur")
+QA_CAMPAIGNS = Counter("spec_api_qa_campaigns_total", "Agent QA : spécifications chargées")
+QA_GENERATIONS = Counter("spec_api_qa_generations_total", "Agent QA : générations de cas de test")
+QA_PUSHES = Counter("spec_api_qa_pushes_total", "Agent QA : envois vers Xray")
 LOGINS = Counter("spec_api_logins_total", "Tentatives de connexion", ["result"])
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
