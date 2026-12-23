@@ -114,8 +114,75 @@ def main() -> int:
         print(f"traces Langfuse du run : {traces['traces']} (coût {traces['total_cost_usd']} $) {traces.get('url', '')}")
         if not traces["traces"]:
             sys.exit("ÉCHEC : aucune trace du run dans Langfuse")
+        agent_po(call, time.monotonic() + 300)
     print("OK")
     return 0
+
+
+PO_DOCUMENT = """# Boutique en ligne
+
+## Paiement
+Le client paie sa commande par carte bancaire. Un paiement refusé affiche un message.
+
+## Compte client
+Le client crée un compte avec son adresse e-mail et peut le supprimer.
+"""
+
+
+def agent_po(call, deadline: float) -> None:
+    """Agent PO : document chargé, backlog généré, modifié, affiné. Jira n'est pas branché ici."""
+
+    def wait(backlog_id: str, done) -> dict:
+        while True:
+            backlog = call("GET", f"/po/backlogs/{backlog_id}").json()
+            if done(backlog):
+                return backlog
+            if time.monotonic() > deadline:
+                sys.exit("ÉCHEC : l'agent PO n'a pas terminé")
+            time.sleep(2)
+
+    created = call(
+        "POST", "/po/backlogs", 201,
+        json={"title": "Backlog boutique", "document_name": "boutique.md", "content": PO_DOCUMENT},
+    ).json()
+    backlog = wait(created["id"], lambda b: b["status"] != "generating")
+    if backlog["status"] != "ready":
+        sys.exit(f"ÉCHEC : backlog {backlog['status']} : {backlog['error']}")
+    stories = sum(len(epic["stories"]) for epic in backlog["epics"])
+    assert backlog["epics"] and stories, "backlog vide"
+    print(f"agent PO : {len(backlog['epics'])} epics, {stories} stories")
+
+    epics = [
+        {**{k: v for k, v in epic.items() if k != "jira"},
+         "stories": [{k: v for k, v in story.items() if k != "jira"} for story in epic["stories"]]}
+        for epic in backlog["epics"]
+    ]
+    epics[0]["title"] = "Paiement en ligne"
+    saved = call(
+        "PUT", f"/po/backlogs/{backlog['id']}",
+        json={"title": backlog["title"], "epics": epics, "version": backlog["version"]},
+    ).json()
+    assert saved["epics"][0]["title"] == "Paiement en ligne", "modification non enregistrée"
+
+    first = saved["epics"][0]
+    call(
+        "POST", f"/po/backlogs/{backlog['id']}/refine", 202,
+        json={"scope": "story", "epic_id": first["id"], "story_id": first["stories"][0]["id"],
+              "instruction": "Ajoute le cas du paiement refusé."},
+    )
+    refined = wait(backlog["id"], lambda b: b["refine"]["status"] != "running")
+    if refined["refine"]["status"] != "done":
+        sys.exit(f"ÉCHEC : affinage {refined['refine']['status']} : {refined['refine']['error']}")
+    print(f"agent PO : story affinée ({len(refined['refine']['changed'])} élément(s) modifié(s))")
+
+    jira = call("GET", "/jira/status").json()
+    if jira["configured"]:
+        print(f"Jira configuré ({jira['base_url']}) : envoi non joué par ce parcours")
+    else:
+        refused = call("POST", f"/po/backlogs/{backlog['id']}/push", 502, json={"project_key": "DEMO"}).json()
+        assert refused["error"]["code"] == "jira_not_configured", refused
+        print("Jira non configuré : l'envoi est refusé avec un message clair")
+    call("DELETE", f"/po/backlogs/{backlog['id']}", 204)
 
 
 if __name__ == "__main__":
