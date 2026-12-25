@@ -1,0 +1,51 @@
+# Recherche : Agent QA, Docling, pgvector, extraction selon la taille
+
+Vérifié le 2026-12-25 (documentation Docling, index PyPI). Rien n'a encore été exécuté : les points marqués « à mesurer » le seront pendant l'implémentation.
+
+## 1. Lecture des documents : Docling
+
+- **Décision** : `docling` 2.x (2.159 au 2026-12-25) dans le worker, par `DocumentConverter` et `DocumentStream` (le document vient de S3, en mémoire). Export en Markdown (`export_to_markdown`), que le découpage actuel par titres sait déjà lire.
+- **Pourquoi** : imposé par la demande ; Docling garde titres, listes, tableaux et ordre de lecture, pour PDF, DOCX, PPTX, HTML.
+- **Markdown et texte** : pas de Docling. Ces fichiers sont déjà du texte structuré, la lecture actuelle est exacte et ne charge aucun modèle.
+- **Dépendance facultative** : `docling` est un extra du paquet (`spec-agent[docling]`), installé dans l'image Docker. S'il manque ou s'il échoue sur un document, la lecture simple actuelle (`python-docx`, `pypdf`) prend le relais (FR-003). Les tests unitaires de la CI n'installent pas Docling ; le parcours Docker l'exerce sur un petit PDF.
+- **Torch** : roues CPU (`--extra-index-url https://download.pytorch.org/whl/cpu`), pas de GPU dans la pile.
+- **Modèles** : téléchargés à la construction de l'image (`docling-tools models download`), lus par `DOCLING_ARTIFACTS_PATH`. Aucun téléchargement à l'exécution, le conteneur peut tourner sans réseau.
+- **Garde-fous** : `max_num_pages` et `max_file_size` passés à `convert` (réglages `QA_MAX_PAGES`, 500 par défaut, et la limite de dépôt existante) ; `OMP_NUM_THREADS` laissé à 4.
+- **Alternatives écartées** : Docling partout, y compris Markdown (charge des modèles pour rien) ; service `docling-serve` séparé (un conteneur de plus, sans besoin de le partager aujourd'hui).
+- **À mesurer** : taille ajoutée à l'image (estimation : 2 Go), temps de lecture d'un PDF de 100 pages sur le Mac.
+
+## 2. Reconnaissance de caractères
+
+- **Décision** : RapidOCR (`docling[rapidocr]`, ONNX), `do_ocr=True` par défaut, langues `QA_OCR_LANGUAGES=fr,en`, coupure par `QA_OCR=false`. Docling ne passe l'OCR que sur les zones sans couche de texte ; un PDF né numérique n'est pas ralenti.
+- **Pourquoi** : pas de dépendance système (Tesseract demande des paquets et des données de langue), plus léger qu'EasyOCR, et la sélection automatique de Docling ne prend jamais Tesseract.
+- **Alternatives écartées** : EasyOCR (modèles plus lourds), Tesseract (paquets système), modèle de vision par la passerelle (coût par page, données envoyées au fournisseur).
+- **Trace** : un document est marqué « lu par OCR » quand au moins une page n'avait pas de couche de texte (FR-018).
+
+## 3. Passages : pgvector
+
+- **Décision** : table `qa_chunks` dans la base `specagent` du Postgres de la pile. Image `pgvector/pgvector:pg15` à la place de `postgres:15.6` (même version majeure, le volume existant reste lisible). Extension créée par `docker/db-init.sh` (superutilisateur), table créée par la migration Alembic `0004_qa_chunks`.
+- **Colonne vecteur sans dimension fixe** (`vector`), recherche exacte filtrée par campagne. Une campagne compte au plus quelques milliers de passages : la recherche exacte y répond en millisecondes, donne un rappel parfait et n'impose pas la dimension du modèle d'embeddings (1536, 3072, 64 pour le faux modèle). Un index HNSW exigerait une dimension fixe et ne sert qu'au-delà de centaines de milliers de lignes par requête.
+- **Recherche lexicale en base** : colonne `tsv` générée (`to_tsvector('simple', …)`) avec index GIN, requête en OU sur les mots, classée par `ts_rank_cd`. Remplace le BM25 en mémoire.
+- **Ce qui reste en Python** : reformulation en plusieurs requêtes, fusion par rangs réciproques, reclassement par le modèle, ajout des passages voisins (par position).
+- **Accès du worker** : `psycopg` 3 synchrone et le paquet `pgvector`, URL `QA_DATABASE_URL`. Le worker n'écrit que dans `qa_chunks`. L'API supprime les passages d'une campagne (clé étrangère `ON DELETE CASCADE`).
+- **Écart avec la constitution (II)** : le worker et l'API partagent maintenant une table. Le contrat est écrit (`contracts/qa_chunks.md`) et vérifié par un test, comme le contrat des workflows.
+- **Alternatives écartées** : base vectorielle séparée (un service de plus), index sur S3 comme aujourd'hui (relu en entier à chaque recherche, contraire à la demande), dimension fixe avec HNSW (casse au changement de modèle).
+
+## 4. Découpage en passages
+
+- **Décision** : garder le découpage actuel (`qa_docs.chunk_document`, par sections et chemin de titres, 1 200 caractères), appliqué au Markdown rendu par Docling. Un tableau n'est jamais coupé au milieu d'une ligne ; s'il dépasse la taille d'un passage, son en-tête est répété dans chaque morceau.
+- **Pourquoi** : les sections servent aussi à l'extraction (source d'une exigence) ; un seul découpage pour les deux usages. Le `HybridChunker` de Docling compte en tokens d'un tokenizer à charger et ne connaît pas nos sections.
+- **Alternative écartée** : `HybridChunker` de Docling (second découpage, tokenizer supplémentaire).
+
+## 5. Extraction selon la taille
+
+- **Seuil** : `QA_SINGLE_PASS_MAX_CHARS`, 20 000 par défaut, comparé au texte de la spécification. Mesure du 23 décembre : une section dense donne une exigence pour 160 caractères environ ; 20 000 caractères donnent de l'ordre de 125 exigences, soit environ 12 000 tokens de sortie, sous `LLM_MAX_TOKENS` (16 000).
+- **Un seul passage** : le prompt d'extraction actuel, avec toutes les sections du document. Si la réponse atteint la limite de sortie, bascule sur le mode découpé (FR-013).
+- **Map** : l'extraction par groupes actuelle (6 000 caractères, parallèle, groupes gardés entre reprises).
+- **Reduce** : nouveau prompt `qa-consolidate-requirements`. Le programme regroupe d'abord les exigences candidates qui se ressemblent (similarité des énoncés, par embeddings s'ils existent, sinon par mots) ; seuls les groupes d'au moins deux candidates partent au modèle, par lots. Le modèle répond par des fusions (`garder`, `fusionner`, énoncé retenu). Le programme vérifie que chaque numéro cité existe et n'est fusionné qu'une fois, garde toutes les sources, laisse intactes les candidates non citées. Ainsi la consolidation ne peut ni inventer ni perdre une exigence (FR-012), et son coût dépend du nombre de doublons probables, pas de la taille du document.
+- **Repli** : consolidation en échec, le dédoublonnage actuel (énoncés identiques) s'applique (FR-013).
+- **Alternatives écartées** : envoyer toute la liste au modèle pour réécriture (réponse aussi longue que la liste, risque de coupure et de pertes) ; seuil en tokens (demande un tokenizer, sans gain).
+
+## 6. Campagnes existantes
+
+- **Décision** : pas de migration des index S3. Si `qa_chunks` n'a aucune ligne pour une campagne, l'ingestion est rejouée à partir des textes déjà lus (`text.md` sur S3), sans relire les originaux.

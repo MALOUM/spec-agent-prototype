@@ -1,0 +1,82 @@
+# Tasks: Agent QA, ingestion Docling, passages dans pgvector, extraction selon la taille
+
+**Input**: `specs/001-qa-docling-pgvector/` (spec.md, plan.md, research.md, data-model.md, contracts/)
+
+**Tests**: demandés par la constitution (principe V) : chaque histoire vient avec les siens.
+
+## Format: `[ID] [P?] [Story] Description`
+
+`[P]` : peut se faire en parallèle (fichiers différents, pas de dépendance).
+
+## Phase 1: Setup
+
+- [ ] T001 Remplacer l'image `postgres:15.6` par `pgvector/pgvector:pg15` (services `postgres` et `db-init`) dans `docker-compose.yml`
+- [ ] T002 Créer l'extension `vector` dans la base `specagent` dans `docker/db-init.sh` (rejouable)
+- [ ] T003 [P] Ajouter `psycopg[binary]`, `pgvector` et l'extra `docling` (`docling[rapidocr]`) dans `pyproject.toml`
+- [ ] T004 [P] Ajouter les réglages `QA_DATABASE_URL`, `QA_SINGLE_PASS_MAX_CHARS`, `QA_DOCLING`, `QA_OCR`, `QA_OCR_LANGUAGES`, `QA_MAX_PAGES` dans `src/spec_agent/config.py`, `docker-compose.yml` et `.env.example`
+
+## Phase 2: Foundational (bloque toutes les histoires)
+
+- [ ] T005 Migration `backend/alembic/versions/0004_qa_chunks.py` (table, index, cascade, colonne `tsv` générée) et `QaChunkRow` dans `backend/src/spec_api/infrastructure/db/models.py`
+- [ ] T006 `src/spec_agent/qa_store.py` : connexion, remplacement des passages d'un document, recherche par sens, recherche par mots, voisins, comptage, message clair si la table ou l'extension manque
+- [ ] T007 [P] Tests de `qa_store` sur un Postgres réel avec pgvector dans `tests/test_qa_store.py` (ignorés si aucune base de test n'est joignable) et service Postgres pgvector dans le job worker de `.github/workflows/ci.yml`
+- [ ] T008 [P] Test de contrat des colonnes de `qa_chunks` entre worker et API dans `tests/test_api_contract.py`
+- [ ] T009 Le worker attend l'API saine (`depends_on`) dans `docker-compose.yml`
+
+## Phase 3: User Story 4 - Passages enregistrés en base (P2, faite d'abord : les autres s'appuient dessus)
+
+**Test indépendant** : créer une campagne, voir ses passages en base, générer des cas de test, supprimer la campagne, ne plus rien trouver.
+
+- [ ] T010 [US4] Tests : ingestion qui écrit en base, document ajouté sans recalcul des autres, repli sans embeddings, cloisonnement entre campagnes, dans `tests/test_qa.py`
+- [ ] T011 [US4] `ingest_documents` écrit les passages par `qa_store` (empreinte par passage, vecteurs recalculés si le modèle change) dans `src/spec_agent/qa.py`
+- [ ] T012 [US4] `RagIndex` cherche en base (sens et mots), garde reformulation, fusion, reclassement et voisins, dans `src/spec_agent/qa_rag.py` ; retrait de l'index S3 et du BM25 en mémoire
+- [ ] T013 [US4] Campagne sans passages en base : réingestion depuis `text.md` dans `src/spec_agent/qa.py`
+- [ ] T014 [P] [US4] Suppression en cascade vérifiée et `chunks` dans le résumé, dans `backend/tests/test_qa_api.py` et `backend/src/spec_api/application/qa.py`
+
+## Phase 4: User Story 1 - Un seul passage sous le seuil (P1)
+
+**Test indépendant** : document sous le seuil, un seul appel d'extraction, sources et citations présentes.
+
+- [ ] T015 [US1] Tests : choix du mode au seuil (inclus), un seul appel, bascule si la réponse est coupée, dans `tests/test_qa_extract.py`
+- [ ] T016 [US1] Créer `src/spec_agent/qa_extract.py` : y déplacer l'extraction de `qa.py`, ajouter `choose_mode` et l'extraction en un seul passage avec bascule
+- [ ] T017 [US1] Écrire `extraction` dans `requirements.json` et `extraction_mode` dans le résumé ; ligne dans le suivi en direct
+
+## Phase 5: User Story 2 - Découpage puis consolidation au-dessus du seuil (P1)
+
+**Test indépendant** : document au-dessus du seuil, une règle répétée dans deux chapitres donne une exigence à deux sources.
+
+- [ ] T018 [US2] Tests : regroupement des candidates, fusion avec toutes les sources, numéro inconnu ou fusionné deux fois refusé, consolidation en échec, reprise qui garde les groupes lus, dans `tests/test_qa_extract.py`
+- [ ] T019 [P] [US2] Prompt `qa-consolidate-requirements` dans `src/spec_agent/prompts.py`
+- [ ] T020 [US2] Regroupement des candidates par similarité et consolidation par lots, avec contrôle par programme et repli, dans `src/spec_agent/qa_extract.py`
+- [ ] T021 [P] [US2] Consolidation simulée dans `mock_llm/server.py`
+- [ ] T022 [US2] Champs `sources` et `merged_from` des exigences, lus par l'API sans perte, dans `backend/tests/test_qa_api.py`
+
+## Phase 6: User Story 3 - Lecture par Docling, tableaux et OCR (P2)
+
+**Test indépendant** : PDF avec tableau, le texte lu contient le tableau, une exigence en cite une ligne.
+
+- [ ] T023 [US3] Tests : lecteur Docling simulé, repli sur la lecture simple, document sans texte, tableau jamais coupé au milieu d'une ligne, formats acceptés, dans `tests/test_qa.py`
+- [ ] T024 [US3] Lecture par Docling (`DocumentConverter`, `DocumentStream`, limites de pages et de taille, OCR RapidOCR et langues) avec repli, et `meta.json` par document, dans `src/spec_agent/qa_docs.py`
+- [ ] T025 [US3] Découpage qui garde les tableaux entiers et répète l'en-tête, dans `src/spec_agent/qa_docs.py`
+- [ ] T026 [US3] `Dockerfile` : extra `docling`, torch CPU, modèles téléchargés à la construction, `DOCLING_ARTIFACTS_PATH`, argument `WITH_DOCLING`
+- [ ] T027 [P] [US3] Formats `.pptx`, `.html`, `.htm` acceptés dans `backend/src/spec_api/domain/qa.py` et `backend/tests/test_qa_api.py`
+- [ ] T028 [US3] `readers` et `ocr_documents` dans le résumé de la campagne, dans `src/spec_agent/qa.py`
+
+## Phase 7: Écrans, parcours, documentation
+
+- [ ] T029 [P] Écrans : formats au dépôt, mode d'extraction, nombre de passages, document lu par OCR, sources multiples d'une exigence, dans `frontend/src/apps/qa/` avec leurs tests
+- [ ] T030 Parcours : PDF avec tableau, campagne en map-reduce, passages en base puis supprimés, dans `scripts/smoke.py` ; réglages de la CI dans `.github/workflows/ci.yml`
+- [ ] T031 [P] README et `.env.example` : Docling, OCR, pgvector, seuil, limites connues
+- [ ] T032 Dérouler `quickstart.md` ; noter dans la PR ce qui reste à vérifier sur le Mac (vrai modèle, 88 000 caractères, PDF numérisé, taille de l'image)
+
+## Dependencies & Execution Order
+
+- Phase 1, puis phase 2 : bloquent tout le reste.
+- US4 (phase 3) avant US1 et US2 : l'extraction et la consolidation utilisent les passages et les embeddings en base.
+- US1 avant US2 : même module, le mode découpé prolonge le choix du mode.
+- US3 est indépendante des phases 4 et 5 ; placée après parce qu'elle alourdit l'image.
+- Phase 7 à la fin.
+
+## Implementation Strategy
+
+Livrable intermédiaire après la phase 5 : pgvector et les deux modes d'extraction fonctionnent avec la lecture actuelle des documents. Docling et l'OCR s'ajoutent ensuite sans rien changer au reste.

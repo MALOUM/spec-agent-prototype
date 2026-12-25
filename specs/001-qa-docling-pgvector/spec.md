@@ -2,7 +2,7 @@
 
 **Feature Branch**: `claude/project-thread-mt4vxs`
 **Created**: 2026-12-25
-**Status**: Draft
+**Status**: Validée par Fares le 2026-12-25, avec la lecture des documents numérisés (OCR) ajoutée au périmètre
 **Input**: User description: "Je veux utiliser docling et pgvector sur QA. Ingest met les chunk et pour l'extraction c'est soit single pass si inférieur à un seuil sinon map reduce"
 
 ## User Scenarios & Testing *(mandatory)*
@@ -78,7 +78,8 @@ Un testeur charge un PDF ou un document Word avec des titres, des tableaux et de
 
 - Document exactement au seuil : traité en un seul passage (le seuil est inclus).
 - Document sans aucun titre : découpé par blocs de taille fixe, comme aujourd'hui.
-- PDF numérisé (images sans texte) : la reconnaissance de caractères n'est pas activée par défaut ; la campagne s'arrête avec le message « document sans texte lisible ».
+- PDF numérisé (images sans texte) : le texte est lu par reconnaissance de caractères. Si rien de lisible n'en sort, la campagne s'arrête avec le message « document sans texte lisible ».
+- Page numérisée de travers ou de mauvaise qualité : le texte reconnu peut contenir des erreurs ; l'exigence garde sa citation telle qu'elle a été lue, et l'écran indique que le document a été lu par reconnaissance de caractères.
 - Très gros document (plusieurs centaines de pages) : la lecture avancée peut prendre plusieurs minutes ; le suivi affiche l'avancement et la tâche ne dépasse pas son délai.
 - Campagnes créées avant cette évolution : elles restent consultables ; leur index est reconstruit en base à la première opération qui en a besoin.
 - Plus de 400 exigences après consolidation : la liste est limitée à 400, comme aujourd'hui, et le suivi le dit.
@@ -103,6 +104,8 @@ Un testeur charge un PDF ou un document Word avec des titres, des tableaux et de
 - **FR-014**: Le suivi en direct et le résumé de la campagne MUST indiquer le mode d'extraction utilisé, le nombre de passages enregistrés et le mode de recherche.
 - **FR-015**: Les parties déjà lues MUST être gardées quand la tâche est rejouée.
 - **FR-016**: Le parcours complet MUST continuer de fonctionner sans aucune clé, avec le faux modèle.
+- **FR-017**: L'ingestion MUST lire par reconnaissance de caractères les pages ou zones sans couche de texte (PDF numérisés, images dans un document), en français et en anglais par défaut, langues réglables. La reconnaissance MUST pouvoir être coupée par un réglage.
+- **FR-018**: Le résumé de la campagne MUST indiquer, par document, s'il a été lu par reconnaissance de caractères.
 
 ### Key Entities
 
@@ -122,6 +125,7 @@ Un testeur charge un PDF ou un document Word avec des titres, des tableaux et de
 - **SC-005**: Après suppression d'une campagne, il reste zéro passage de cette campagne en base.
 - **SC-006**: La recherche de passages pour une exigence répond en moins de 2 secondes sur une campagne de 5 000 passages, hors appels au modèle.
 - **SC-007**: Le parcours complet de la CI reste vert, sans clé de modèle.
+- **SC-008**: Un PDF numérisé de test (une page de règles, sans couche de texte) donne au moins une exigence dont la citation se retrouve dans le texte reconnu.
 
 ## Assumptions
 
@@ -131,7 +135,7 @@ Un testeur charge un PDF ou un document Word avec des titres, des tableaux et de
 - Le seuil se compare à la taille du texte de la spécification seule, pas des documents de contexte. 20 000 caractères est proposé parce qu'une section dense donne environ une exigence pour 160 caractères : au-delà, la réponse d'un seul passage risque de dépasser la limite de sortie du modèle.
 - Les passages sont enregistrés dans le Postgres de la pile, dans la base de l'application, avec l'extension pgvector. Le worker y écrit, ce qui est nouveau : jusqu'ici seul l'API utilisait cette base.
 - Sans modèle d'embeddings configuré, la recherche lexicale se fait aussi en base.
-- La reconnaissance de caractères (documents numérisés) est hors périmètre : elle alourdit beaucoup l'image et le temps de lecture. Elle pourra s'activer plus tard par un réglage.
-- Les images et schémas des documents ne sont pas interprétés.
+- La reconnaissance de caractères est dans le périmètre (choix de Fares du 2026-12-25). Elle ne s'applique qu'aux zones sans couche de texte, alourdit l'image du worker et ralentit la lecture des documents numérisés.
+- Les schémas et illustrations ne sont pas interprétés : seul le texte qu'ils contiennent est lu.
 - L'écran change peu : formats acceptés au dépôt, mode d'extraction et nombre de passages affichés. La génération des cas de test et l'envoi vers Xray ne changent pas.
 - Docling alourdit l'image du worker (modèles d'analyse de mise en page) et rend l'ingestion d'un gros PDF plus lente que la lecture actuelle.
