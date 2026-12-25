@@ -159,6 +159,7 @@ def agent_qa(call) -> None:
         sys.exit(f"ÉCHEC : recherche {detail['summary'].get('search_mode')} au lieu de hybride (embeddings injoignables ?)")
     assert detail["summary"].get("extraction_mode") == "single_pass", "un document court doit être lu en un seul passage"
     assert detail["summary"].get("passages", 0) > 0, "aucun passage enregistré en base"
+    assert detail["summary"].get("situated", 0) > 0, "aucun passage n'a reçu sa phrase de contexte"
 
     chosen = [r["id"] for r in requirements[:2]]
     call("POST", f"/qa/campaigns/{campaign['id']}/generate", 202, json={"requirement_ids": chosen, "instructions": ""})
@@ -189,8 +190,11 @@ def agent_qa(call) -> None:
     merged = [r for r in call("GET", f"/qa/campaigns/{long['id']}/requirements").json() if len(r.get("sources") or []) > 1]
     assert summary.get("merged", 0) >= 1 and merged, f"aucune exigence répétée n'a été réunie : {summary}"
     assert {s["section_title"] for s in merged[0]["sources"]} == {"Connexion", "Connexion (rappel)"}, merged[0]["sources"]
+    # Chaque partie est lue deux fois : la seconde lecture retrouve des exigences que la première n'a pas relevées.
+    assert summary.get("recovered", 0) >= 1, f"la seconde lecture n'a rien retrouvé : {summary}"
     print(
         f"agent QA : {len(spec)} caractères lus en {summary['extraction_groups']} parties, "
+        f"{summary['recovered']} exigence(s) retrouvée(s) à la relecture, "
         f"{summary['merged']} doublon(s) réuni(s), {summary['requirements']} exigences"
     )
 
@@ -199,11 +203,17 @@ def agent_qa(call) -> None:
     pdf = call("POST", "/qa/campaigns", 201, json={"name": "Parcours QA PDF", "spec": upload_pdf, "context": []}).json()
     summary = wait(pdf["id"], "extraction sur un PDF")["summary"]
     reader = (summary.get("readers") or {}).get("regles.pdf")
+    chunker = (summary.get("chunkers") or {}).get("regles.pdf")
     quotes = " ".join(r["source"]["quote"] for r in call("GET", f"/qa/campaigns/{pdf['id']}/requirements").json())
-    print(f"agent QA : PDF lu par {reader}, {summary['requirements']} exigences, {summary['passages']} passages")
+    print(
+        f"agent QA : PDF lu par {reader}, découpé par {chunker}, {summary['requirements']} exigences, "
+        f"{summary['passages']} passages"
+    )
     assert summary["requirements"] > 0 and summary["passages"] > 0 and quotes.strip(), "PDF non lu"
     if os.environ.get("EXPECT_DOCLING", "1") != "0" and reader != "docling":
         sys.exit(f"ÉCHEC : PDF lu par « {reader} » au lieu de Docling (image construite sans Docling ? EXPECT_DOCLING=0 pour l'accepter)")
+    if os.environ.get("EXPECT_DOCLING", "1") != "0" and chunker != "docling":
+        sys.exit(f"ÉCHEC : PDF découpé par « {chunker} » au lieu du découpeur de Docling (voir les journaux du worker)")
     call("DELETE", f"/qa/campaigns/{pdf['id']}", 204)
     call("GET", f"/qa/campaigns/{pdf['id']}", 404)
     Path(os.environ.get("QA_DELETED_FILE", "/tmp/qa-deleted-campaign")).write_text(pdf["id"])  # noqa: S108 - lu par la CI

@@ -152,3 +152,19 @@ Après relecture critique de l'approche, Fares a demandé d'implémenter la meil
 - **SC-009** : sur une spécification au-dessus du seuil, tous les appels d'extraction reçoivent le même document entier, et le premier est lancé seul avant les autres.
 
 Non mesuré : le gain de qualité face au découpage simple et le coût réel avec cache, à comparer sur la spécification de 88 000 caractères.
+
+## Amendement du 2026-12-26 : deux lectures, passages situés, découpage par Docling
+
+Après une recherche sur le web, sur GitHub et dans la documentation des bibliothèques (Context7), Fares a demandé de tout implémenter (« Implémente tout proprement en respectant les patterns »). Ce qui change :
+
+- **FR-019 amendée** : la taille jusqu'à laquelle le document entier est joint à chaque partie passe à 250 000 caractères par défaut. La qualité de lecture d'un modèle baisse avant que son contexte soit plein.
+- **FR-021 remplacée** : chaque lecture (document entier en un passage, ou partie) MUST être faite un nombre réglable de fois, deux par défaut, de façon indépendante. La première lecture fait foi. D'une lecture suivante, le système MUST n'ajouter que les exigences dont l'extrait cité se retrouve dans le texte, à un endroit qu'aucune exigence déjà gardée ne cite. L'échec d'une lecture suivante MUST laisser le résultat acquis. Avec une seule lecture, le contrôle de complétude de l'ancienne FR-021 s'applique.
+- **FR-023** : l'écran MUST dire combien d'exigences ont été retrouvées par une lecture suivante.
+- **FR-024** : à l'ingestion, chaque passage MUST recevoir une phrase qui le situe dans son document, écrite par le modèle avec le document entier sous les yeux, et indexée avec lui (mots et vecteur). Cette phrase MUST NOT être présentée ensuite comme texte du document. Elle MUST n'être demandée qu'une fois par passage. Un passage sans phrase (réponse inexploitable, document trop long) MUST rester indexé par ses titres. Le réglage MUST pouvoir être coupé.
+- **FR-025** : un document lu par Docling MUST être découpé en passages par le découpeur de Docling, qui suit la structure reconnue du document ; un tableau coupé MUST garder son en-tête. Si ce découpage échoue, le découpage du Markdown MUST prendre le relais.
+- **FR-026** : le dépôt MUST fournir de quoi mesurer l'extraction contre un jeu de référence (spécifications et exigences attendues) : rappel, précision, exigences manquées et relevées en plus.
+- **SC-010** : sur le parcours de la pile, la seconde lecture d'une longue spécification retrouve au moins une exigence, tous les passages d'un document court portent une phrase de contexte, et le PDF est découpé par Docling.
+
+Sources de ces choix : LangExtract (lectures indépendantes fusionnées par position dans le texte), l'article GraphRAG (une relecture retrouve des éléments, davantage sur de petits morceaux), « Contextual Retrieval » d'Anthropic (phrase de contexte par passage), la documentation de Docling (`HybridChunker`) et de pgvector (recherche exacte filtrée, fusion par rangs).
+
+Non mesuré avec un vrai modèle : le gain de rappel de la seconde lecture, celui des phrases de contexte sur la recherche, et leur coût. Le jeu de référence est à constituer avec de vraies spécifications.

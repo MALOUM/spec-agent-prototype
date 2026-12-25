@@ -97,3 +97,16 @@ Livrable intermédiaire après la phase 5 : pgvector et les deux modes d'extract
 - [x] T036 Seuil à 40 000, `QA_CONTEXT_MAX_CHARS`, dans `config.py`, `docker-compose.yml`, `.env.example`
 - [x] T037 Poids de rareté des mots dans la recherche lexicale, dans `src/spec_agent/qa_store.py`
 - [x] T038 Tests (`tests/test_qa_extract.py`, `tests/test_qa_store.py`), écrans, parcours, README
+
+## Phase 9 : amendement du 2026-12-26 (deux lectures, passages situés, découpage par Docling)
+
+- [x] T039 Lectures répétées : `quote_span`, `merge_passes`, `read_passes`, réglage `QA_EXTRACT_PASSES`, dans `src/spec_agent/qa_extract.py`, `qa.py`, `config.py`
+- [x] T040 Phrase de contexte : prompt `qa-chunk-context`, `qa_rag.contextualize`, champ `Chunk.context`, colonne `context` de `qa_chunks`, `contexts.json`, réglage `QA_CHUNK_CONTEXT`, dans `src/spec_agent/qa_rag.py`, `qa_docs.py`, `qa_store.py`, `qa.py`, `prompts.py`, `backend/alembic/versions/0004_qa_chunks.py`
+- [x] T041 Découpage par le `HybridChunker` de Docling, rattachement aux sections, repli sur le découpage du Markdown, dans `src/spec_agent/qa_docs.py`, `qa.py`, `pyproject.toml`
+- [x] T042 `QA_CONTEXT_MAX_CHARS` à 250 000 dans `config.py`, `docker-compose.yml`, `.env.example`
+- [x] T043 Mesure contre un jeu de référence : `scripts/qa_eval.py`, `eval/qa/README.md`, `eval/qa/exemple/`
+- [x] T044 Résumé de la campagne (`recovered`, `situated`, `chunkers`) dans l'API et à l'écran
+- [x] T045 Tests (`tests/test_qa_extract.py`, `tests/test_qa_ingest.py`, `tests/test_qa_store.py`, API, écran), faux modèle, parcours de la pile, README
+- [ ] T046 Mesurer avec un vrai modèle sur de vraies spécifications (rappel avec une et deux lectures, recherche avec et sans phrase de contexte, coût)
+
+Écart : la colonne `context` est ajoutée dans la migration `0004_qa_chunks` elle-même, pas dans une migration suivante, parce que cette migration n'est encore sur aucune base (PR 12 non fusionnée). Une base où `0004` a déjà été appliquée depuis cette branche doit la rejouer (`alembic downgrade 0003_qa` puis `upgrade head`).

@@ -3,7 +3,7 @@
 Aucune route nouvelle, aucune route retirée.
 
 - `PUT /uploads/document` : accepte en plus `.pptx`, `.html`, `.htm`. Refus inchangé pour les autres formats (422).
-- `GET /campaigns/{id}` et liste : `summary` porte en plus `extraction_mode` (`single_pass`, `in_context` ou `map_reduce`), `extraction_groups`, `merged`, `extraction_fallback`, `ocr_documents`, `readers` ; `passages` compte les passages en base.
+- `GET /campaigns/{id}` et liste : `summary` porte en plus `extraction_mode` (`single_pass`, `in_context` ou `map_reduce`), `extraction_groups`, `recovered` (exigences retrouvées par une lecture suivante), `merged`, `extraction_fallback`, `ocr_documents`, `readers`, `chunkers` ; `passages` compte les passages en base et `situated` ceux qui portent une phrase de contexte.
 - `GET /campaigns/{id}/requirements` : chaque exigence peut porter `sources` (liste) et `merged_from`.
 - `DELETE /campaigns/{id}` : supprime aussi les passages en base.
 

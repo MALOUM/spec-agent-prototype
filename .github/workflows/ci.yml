@@ -158,8 +158,9 @@ jobs:
           total=$(query "SELECT count(*) FROM qa_chunks")
           vectors=$(query "SELECT count(embedding) FROM qa_chunks")
           deleted=$(query "SELECT count(*) FROM qa_chunks WHERE campaign_id = '$(cat /tmp/qa-deleted-campaign)'")
-          echo "passages : $total, avec vecteur : $vectors, restants de la campagne supprimée : $deleted"
-          [ "$total" -gt 0 ] && [ "$vectors" = "$total" ] && [ "$deleted" = "0" ]
+          situated=$(query "SELECT count(*) FROM qa_chunks WHERE context <> ''")
+          echo "passages : $total, avec vecteur : $vectors, avec phrase de contexte : $situated, restants de la campagne supprimée : $deleted"
+          [ "$total" -gt 0 ] && [ "$vectors" = "$total" ] && [ "$situated" -gt 0 ] && [ "$deleted" = "0" ]
           echo "Taille de l'image du worker :"
           docker image ls spec-agent:local --format '{{.Size}}'
       - name: Journaux en cas d'échec
