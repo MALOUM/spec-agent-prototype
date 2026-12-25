@@ -86,6 +86,15 @@ def decide_qa(messages: list[dict], system_text: str, user_text: str) -> dict | 
                     }
                 )
         return {"text": json.dumps({"exigences": items})}
+    if head.startswith("Tu es analyste de test. Une longue spécification"):
+        # Consolidation : dans un groupe, deux énoncés égaux à la mention « (rappel) » près sont la même règle.
+        fusions = []
+        for group in re.findall(r"<groupe>\n(.*?)\n</groupe>", user_text, re.DOTALL):
+            same: dict[str, list[int]] = {}
+            for number, statement in re.findall(r'<exigence n="(\d+)"[^>]*>\nTitre : .*?\nÉnoncé : (.*?)\n</exigence>', group, re.DOTALL):
+                same.setdefault(statement.replace(" (rappel)", ""), []).append(int(number))
+            fusions += [{"garder": numbers[0], "fusionner": numbers} for numbers in same.values() if len(numbers) > 1]
+        return {"text": json.dumps({"fusions": fusions})}
     if head.startswith("Tu es analyste de test. Tu affines"):
         ids = re.findall(r'<exigence id="([^"]+)">', user_text)
         decisions = [

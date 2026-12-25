@@ -10,7 +10,8 @@ import fakeredis
 import numpy as np
 import pytest
 
-from spec_agent import live, qa, qa_docs, qa_gherkin, qa_rag
+from qa_memory_store import MemoryChunkStore
+from spec_agent import live, qa, qa_docs, qa_extract, qa_gherkin, qa_rag, qa_store
 from spec_agent.config import load_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,14 @@ class MemoryStorage:
     def exists(self, key):
         return key in self.objects
 
+    def list_keys(self, prefix):
+        return [key for key in self.objects if key.startswith(prefix)]
+
+
+def _settings(**changes):
+    settings = load_settings()
+    return type(settings)(**{**settings.__dict__, **changes})
+
 
 # -- documents ------------------------------------------------------------------
 
@@ -134,24 +143,28 @@ def test_docx_headings_and_tables_become_markdown(tmp_path):
 
 
 def _index(with_vectors=False):
-    chunks = qa_docs.chunk_document("spec", "spec.md", "spec", qa_docs.split_sections(SPEC))
-    chunks += qa_docs.chunk_document("ctx", "securite.md", "context", qa_docs.split_sections(CONTEXT))
-    index = qa_rag.RagIndex(chunks=chunks)
-    if with_vectors:
-        vectors = np.zeros((len(chunks), 4), dtype=np.float32)
-        vectors[:, 0] = 1.0
-        vectors[-1] = [0.0, 1.0, 0.0, 0.0]  # seul le dernier passage (plafonds pro) ressemble à la requête
-        index.embeddings = vectors
-    return index
+    spec = qa_docs.chunk_document("spec", "spec.md", "spec", qa_docs.split_sections(SPEC))
+    context = qa_docs.chunk_document("ctx", "securite.md", "context", qa_docs.split_sections(CONTEXT))
+    store = MemoryChunkStore()
+    for chunks in (spec, context):
+        vectors = None
+        if with_vectors:
+            vectors = [[1.0, 0.0, 0.0, 0.0] for _ in chunks]
+            if chunks is context:
+                vectors[-1] = [0.0, 1.0, 0.0, 0.0]  # seul le dernier passage (plafonds pro) ressemble à la requête
+        store.replace_document("c1", chunks[0].doc_id, chunks, [qa_rag.search_text(c) for c in chunks], vectors, "m")
+    return qa_rag.RagIndex(campaign_id="c1", chunks=spec + context, store=store, embedding_model="m" if with_vectors else "")
 
 
-def test_bm25_ranks_the_passage_with_the_query_terms_first():
+def test_word_search_ranks_the_passage_with_the_query_terms_first():
     index = _index()
     best = index.search(None, ["virement plafonné, demande refusée"])[0][0]
     assert "plafonné à 3 000 euros" in index.chunks[best].text
-    only_context = index.search(None, ["plafond virement euros"], allowed=index.positions(roles=("context",)))
+    only_context = index.search(None, ["plafond virement euros"], roles=("context",))
     assert index.chunks[only_context[0][0]].filename == "securite.md"
+    assert index.has(("context",)) and not index.has(("autre",))
     assert qa_rag.tokenize("L'été à Zürich, c'est d'accord") == ["ete", "zurich", "accord"]
+    assert qa_rag.search_text(index.chunks[best]).startswith("spec md virements")
 
 
 def test_rrf_rewards_agreement_between_rankings():
@@ -168,9 +181,8 @@ def test_hybrid_search_adds_the_vector_ranking():
     assert index.mode == "hybride" and last in hybrid and last not in lexical
 
 
-def test_index_is_stored_and_embeddings_are_reused(monkeypatch):
-    settings = load_settings()
-    settings = type(settings)(**{**settings.__dict__, "embedding_model": "openai/embed"})
+def test_chunks_go_to_the_store_and_embeddings_are_reused(monkeypatch):
+    settings = _settings(embedding_model="openai/embed")
     calls = []
 
     def fake_embed(_settings, texts):
@@ -178,22 +190,33 @@ def test_index_is_stored_and_embeddings_are_reused(monkeypatch):
         return np.ones((len(texts), 3), dtype=np.float32)
 
     monkeypatch.setattr(qa_rag, "embed_texts", fake_embed)
-    storage = MemoryStorage()
+    store = MemoryChunkStore()
     chunks = _index().chunks
-    built = qa_rag.build_index(settings, storage, "qa/c1", chunks[:-1])
-    assert built.mode == "hybride" and calls == [len(chunks) - 1]
-    qa_rag.build_index(settings, storage, "qa/c1", chunks)
-    assert calls == [len(chunks) - 1, 1]  # seul le nouveau passage est calculé
-    loaded = qa_rag.load_index(storage, "qa/c1")
-    assert loaded.mode == "hybride" and len(loaded.chunks) == len(chunks) and loaded.embeddings.shape == (len(chunks), 3)
+    spec = [chunk for chunk in chunks if chunk.doc_id == "spec"]
+    built = qa_rag.build_index(settings, store, "c1", spec)
+    assert built.mode == "hybride" and calls == [len(spec)] and store.writes == ["spec"]
+    qa_rag.build_index(settings, store, "c1", chunks)
+    assert calls == [len(spec), len(chunks) - len(spec)], "seul le nouveau document est calculé"
+    assert store.writes == ["spec", "ctx"], "le document inchangé n'est pas réécrit"
+    loaded = qa_rag.load_index(settings, store, "c1")
+    assert loaded.mode == "hybride" and len(loaded.chunks) == len(chunks)
+    # Autre modèle d'embeddings : les vecteurs en base ne servent plus, tout est recalculé.
+    other = _settings(embedding_model="openai/autre")
+    assert qa_rag.load_index(other, store, "c1").mode == "lexicale"
+    qa_rag.build_index(other, store, "c1", chunks)
+    assert calls[-1] == len(chunks) and qa_rag.load_index(other, store, "c1").mode == "hybride"
+    # Un document retiré de la campagne quitte la base, et une autre campagne ne voit rien.
+    qa_rag.build_index(other, store, "c1", spec)
+    assert store.count("c1") == len(spec) and store.count("c2") == 0
 
 
 def test_search_stays_lexical_when_embeddings_fail(monkeypatch):
-    settings = load_settings()
-    settings = type(settings)(**{**settings.__dict__, "embedding_model": "openai/embed"})
+    settings = _settings(embedding_model="openai/embed")
     monkeypatch.setattr(qa_rag, "embed_texts", lambda *_: (_ for _ in ()).throw(RuntimeError("clé refusée")))
-    index = qa_rag.build_index(settings, MemoryStorage(), "qa/c1", _index().chunks)
+    store = MemoryChunkStore()
+    index = qa_rag.build_index(settings, store, "c1", _index().chunks)
     assert index.mode == "lexicale" and "clé refusée" in index.embedding_error
+    assert store.count("c1") == len(index.chunks) and index.search(settings, ["virement plafonné"])
 
 
 def test_rerank_keeps_useful_passages_and_survives_a_bad_answer(monkeypatch):
@@ -312,6 +335,9 @@ def campaign(mock_llm, monkeypatch):
     ]
     redis = fakeredis.FakeRedis(decode_responses=True)
     live.configure("redis://test", redis)
+    store = MemoryChunkStore()
+    storage.store = store
+    monkeypatch.setattr(qa_store, "open_store", lambda _settings: store)
     yield load_settings(), storage, documents, redis
     live.configure("")
 
@@ -331,7 +357,11 @@ def test_step_one_extracts_numbered_requirements_with_their_source(campaign):
     assert first["type"] == "fonctionnelle" and first["criteria"] == ["Critère simulé."] and first["refined"] is False
     kinds = [event["kind"] for event in _events(redis)]
     assert kinds[0] == "scope_start" and kinds[-1] == "scope_end" and "status" in kinds
-    assert storage.get_json("qa/c1/index/chunks.json")["mode"] == "hybride"
+    ingest = storage.get_json("qa/c1/ingest.json")
+    assert ingest["mode"] == "hybride" and ingest["chunks"] == storage.store.count("c1") > 0
+    assert ingest["readers"] == {"spec.md": "simple"} and ingest["ocr_documents"] == []
+    assert summary["extraction_mode"] == "single_pass" and data["extraction"]["mode"] == "single_pass"
+    assert summary["chunks"] == ingest["chunks"] and summary["search_mode"] == "hybride"
 
 
 def test_context_documents_refine_requirements_and_keep_the_original(campaign):
@@ -421,7 +451,7 @@ def test_a_truncated_answer_splits_the_text_instead_of_asking_again(monkeypatch)
             return _answer(3)[:-20], {"inputTokens": 10, "outputTokens": limit}
         return _answer(2, f"s1-{len(calls)}"), {"inputTokens": 10, "outputTokens": 50}
 
-    monkeypatch.setattr(qa, "_complete", fake)
+    monkeypatch.setattr(qa_extract, "_complete", fake)
     document = {"id": "d1", "filename": "spec.md"}
     found, usage = qa._extract_group(settings, document, ["Architecture"], [section], "français", {"s1": section})
     assert len(calls) >= 3 and calls[0] > 3000, "le texte doit être redécoupé, pas redemandé tel quel"
@@ -435,7 +465,7 @@ def test_an_unreadable_answer_that_cannot_be_split_is_not_retried_forever(monkey
     settings = load_settings()
     section = qa_docs.DocSection(id="s1", index=1, title="Courte", text="Une règle.")
     calls = []
-    monkeypatch.setattr(qa, "_complete", lambda *a: (calls.append(1), ("pas du JSON", {"outputTokens": 5}))[1])
+    monkeypatch.setattr(qa_extract, "_complete", lambda *a: (calls.append(1), ("pas du JSON", {"outputTokens": 5}))[1])
     with pytest.raises(qa.ModelOutputError, match="Courte"):
         qa._extract_group(settings, {"id": "d1", "filename": "spec.md"}, [], [section], "français")
     assert len(calls) == 2
@@ -443,6 +473,7 @@ def test_an_unreadable_answer_that_cannot_be_split_is_not_retried_forever(monkey
 
 def test_groups_already_read_are_kept_when_the_task_is_replayed(campaign, monkeypatch):
     settings, storage, documents, _ = campaign
+    settings = type(settings)(**{**settings.__dict__, "qa_single_pass_max_chars": 100})  # lecture par parties
     documents = documents[:1]
     real = qa._extract_group
     calls: list[str] = []

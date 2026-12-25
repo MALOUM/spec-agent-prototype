@@ -1,0 +1,298 @@
+"""Agent QA : extraction en un seul passage ou par parties puis consolidation, lecture par Docling."""
+
+import json
+import sys
+import types
+
+import pytest
+
+from spec_agent import qa, qa_docs, qa_extract
+from test_qa import SPEC, _settings, campaign, mock_llm  # noqa: F401 - fixtures partagées
+
+LONG_SPEC = SPEC + """
+## Connexion (rappel)
+
+L'utilisateur se connecte avec son adresse électronique et son mot de passe. Après 5 échecs en
+15 minutes, le compte est bloqué pendant 15 minutes.
+"""
+
+
+# -- choix du mode -----------------------------------------------------------------
+
+
+def test_mode_is_single_pass_up_to_the_threshold_included():
+    assert qa_extract.choose_mode(20_000, 20_000) == "single_pass"
+    assert qa_extract.choose_mode(20_001, 20_000) == "map_reduce"
+    assert qa_extract.choose_mode(0, 20_000) == "single_pass"
+    assert _settings().qa_single_pass_max_chars == 20_000
+
+
+def test_a_short_specification_is_read_in_one_call(campaign, monkeypatch):  # noqa: F811
+    settings, storage, documents, redis = campaign
+    real = qa_extract._complete
+    calls = []
+    monkeypatch.setattr(qa_extract, "_complete", lambda *a, **k: (calls.append(a[5]), real(*a, **k))[1])
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    assert calls == ["extraction des exigences"], "un seul appel au modèle pour un document sous le seuil"
+    data = storage.get_json("qa/c1/requirements.json")
+    assert data["extraction"] == {
+        "mode": "single_pass", "chars": data["extraction"]["chars"], "threshold": 20_000,
+        "groups": 0, "candidates": 6, "merged": 0, "fallback": "",
+    }
+    assert 0 < data["extraction"]["chars"] <= 20_000 and summary["extraction_mode"] == "single_pass"
+    assert {r["source"]["section_id"] for r in data["requirements"]} == {"connexion", "virements", "historique"}
+    assert all(r["source"]["quote_found"] for r in data["requirements"])
+    # Rejouée, la tâche ne redemande rien au modèle.
+    qa.extract_requirements(settings, storage, "c1", documents[:1], "français", attempt=1)
+    assert len(calls) == 1
+
+
+def test_a_truncated_single_pass_falls_back_to_reading_by_parts(campaign, monkeypatch):  # noqa: F811
+    settings, storage, documents, _ = campaign
+    limit = max(settings.llm_max_tokens, 8000)
+    real = qa_extract._complete
+    sizes = []
+
+    def fake(*args, **kwargs):
+        user = args[3]
+        sizes.append(user.count("<section id="))
+        if user.count("<section id=") == 3:  # le document entier : réponse coupée
+            return '{"exigences": [{"titre": "T", "enonce": "Le sys', {"inputTokens": 1, "outputTokens": limit}
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(qa_extract, "_complete", fake)
+    monkeypatch.setattr(qa.group_sections, "__defaults__", (300,))
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    extraction = storage.get_json("qa/c1/requirements.json")["extraction"]
+    assert sizes[0] == 3 and sizes.count(3) == 1, "le document entier n'est demandé qu'une fois"
+    assert extraction["mode"] == "map_reduce" and extraction["fallback"] == "truncated" and extraction["groups"] >= 2
+    assert summary["requirements"] == 6 and summary["extraction_mode"] == "map_reduce"
+
+
+# -- consolidation -----------------------------------------------------------------
+
+
+def _req(statement, section="s1", **more):
+    source = {"doc_id": "d", "filename": "spec.md", "section_id": section, "section_title": section.upper(), "quote": "q", "quote_found": True}
+    return {"title": statement[:20], "statement": statement, "type": "fonctionnelle", "priority": "moyenne", "criteria": [], "testable": True, "note": "", "source": source, **more}
+
+
+def test_similar_statements_are_grouped_and_groups_stay_small():
+    statements = [
+        "Le compte est bloqué pendant 15 minutes après 5 échecs de connexion.",
+        "Un virement est plafonné à 3 000 euros par jour.",
+        "Après 5 échecs de connexion, le compte est bloqué 15 minutes.",
+        "La session expire après 120 minutes d'inactivité.",
+    ]
+    pairs = qa_extract.similar_pairs(_settings(embedding_model=""), statements)
+    assert [(i, j) for i, j, _ in pairs] == [(0, 2)]
+    assert qa_extract.cluster(4, pairs) == [[0, 2]]
+    chain = [(n, n + 1, 0.9) for n in range(11)]
+    assert max(len(group) for group in qa_extract.cluster(12, chain, limit=4)) == 4
+
+
+def test_merges_are_checked_before_being_applied():
+    allowed = {0, 1, 2, 3}
+    answer = {"fusions": [
+        {"garder": 0, "fusionner": [0, 2]},
+        {"garder": 1, "fusionner": [1, 9]},      # numéro inconnu du lot
+        {"garder": 3, "fusionner": [3, 2]},      # 2 déjà fusionné
+        {"garder": 1, "fusionner": [1]},         # rien à fusionner
+        {"garder": "x", "fusionner": [1, 3]},    # illisible
+        "n'importe quoi",
+    ]}
+    assert qa_extract.check_merges(answer, allowed) == [(0, [0, 2])]
+    assert qa_extract.check_merges({"fusions": [{"garder": 3, "fusionner": [1]}]}, allowed) == [(3, [3, 1])]
+    assert qa_extract.check_merges("pas un objet", allowed) == [] and qa_extract.check_merges({}, allowed) == []
+
+
+def test_a_merged_requirement_keeps_every_source_and_nothing_else_changes():
+    found = [
+        _req("Règle A, version courte.", "s1", criteria=["c1"], priority="basse"),
+        _req("Règle B.", "s2"),
+        _req("Règle A, version complète et précise.", "s3", criteria=["c1", "c2"], priority="haute", testable=False),
+    ]
+    merged = qa_extract.merge_requirements(found, [(2, [0, 2])])
+    assert [item["statement"] for item in merged] == ["Règle A, version complète et précise.", "Règle B."]
+    kept = merged[0]
+    assert [source["section_id"] for source in kept["sources"]] == ["s3", "s1"] and kept["source"]["section_id"] == "s3"
+    assert kept["criteria"] == ["c1", "c2"] and kept["priority"] == "haute" and kept["testable"] is True and kept["merged_from"] == 2
+    assert merged[1] is found[1] and "sources" not in merged[1]
+    assert qa_extract.merge_requirements(found, []) == found
+    same = qa_extract.dedupe([_req("Règle A.", "s1"), _req("règle a", "s2"), _req("Règle B.", "s2")])
+    assert len(same) == 2 and [s["section_id"] for s in same[0]["sources"]] == ["s1", "s2"]
+
+
+def test_consolidation_only_sends_look_alikes_and_cannot_invent(monkeypatch):
+    found = [
+        _req("Le compte est bloqué pendant 15 minutes après 5 échecs de connexion.", "s1"),
+        _req("Un virement est plafonné à 3 000 euros par jour.", "s2"),
+        _req("Après 5 échecs de connexion, le compte est bloqué 15 minutes.", "s3"),
+    ]
+    sent = []
+
+    def fake(_settings, _model, _system, user, *_a, **_k):
+        sent.append(user)
+        return json.dumps({"fusions": [{"garder": 0, "fusionner": [0, 2]}, {"garder": 1, "fusionner": [1, 7]}]}), {"inputTokens": 5}
+
+    monkeypatch.setattr(qa_extract, "_complete", fake)
+    result, details, usage = qa_extract.consolidate(_settings(embedding_model=""), found, "français")
+    assert len(sent) == 1 and 'n="0"' in sent[0] and 'n="2"' in sent[0] and "plafonné" not in sent[0]
+    assert [item["statement"] for item in result] == [found[0]["statement"], found[1]["statement"]]
+    assert details == {"candidates": 3, "compared": 2, "merged": 1} and usage == {"inputTokens": 5}
+    # Rien ne se ressemble : aucun appel au modèle.
+    sent.clear()
+    alone, details, _ = qa_extract.consolidate(_settings(embedding_model=""), found[:2], "français")
+    assert alone == found[:2] and sent == [] and details["merged"] == 0
+
+
+def test_a_long_specification_is_read_by_parts_then_consolidated(campaign):  # noqa: F811
+    settings, storage, documents, redis = campaign
+    settings = type(settings)(**{**settings.__dict__, "qa_single_pass_max_chars": 200})
+    storage.put_text("qa/c1/documents/spec/original.md", LONG_SPEC)
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    data = storage.get_json("qa/c1/requirements.json")
+    extraction = data["extraction"]
+    assert extraction["mode"] == "map_reduce" and extraction["groups"] >= 1 and extraction["fallback"] == ""
+    assert extraction["candidates"] == 8 and extraction["merged"] == 2 and summary["requirements"] == 6
+    merged = [r for r in data["requirements"] if r.get("merged_from")]
+    assert len(merged) == 2 and all(r["merged_from"] == 2 for r in merged)
+    assert [s["section_id"] for s in merged[0]["sources"]] == ["connexion", "connexion-rappel"]
+    assert [r["id"] for r in data["requirements"]] == [f"EX-{n:03d}" for n in range(1, 7)]
+    assert summary["extraction_mode"] == "map_reduce"
+
+
+def test_a_failed_consolidation_keeps_the_requirements_found(campaign, monkeypatch):  # noqa: F811
+    settings, storage, documents, redis = campaign
+    settings = type(settings)(**{**settings.__dict__, "qa_single_pass_max_chars": 200})
+    storage.put_text("qa/c1/documents/spec/original.md", LONG_SPEC)
+    monkeypatch.setattr(qa_extract, "consolidate", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("modèle indisponible")))
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    extraction = storage.get_json("qa/c1/requirements.json")["extraction"]
+    assert summary["requirements"] == 8 and extraction["fallback"] == "reduce_failed" and extraction["merged"] == 0
+
+
+# -- passages : campagne d'avant pgvector ------------------------------------------
+
+
+def test_a_campaign_without_stored_chunks_is_ingested_again_from_its_texts(campaign):  # noqa: F811
+    settings, storage, documents, _ = campaign
+    qa.extract_requirements(settings, storage, "c1", documents, "français")
+    before = storage.store.count("c1")
+    storage.store.rows.clear()  # comme une campagne créée avant pgvector : textes sur S3, rien en base
+    for document in documents:
+        del storage.objects[document["key"]]  # les originaux ne sont pas relus
+    index = qa.open_index(settings, storage, "c1")
+    assert len(index.chunks) == before == storage.store.count("c1") and index.mode == "hybride"
+    assert {chunk.role for chunk in index.chunks} == {"spec", "context"}
+    with pytest.raises(qa_docs.DocumentError, match="aucun document lu"):
+        qa.open_index(settings, storage, "inconnue")
+
+
+# -- lecture des documents ---------------------------------------------------------
+
+
+class _FakeDocument:
+    pages = {1: object(), 2: object()}
+    tables = [object()]
+
+    def export_to_markdown(self, image_placeholder=""):
+        return "## Règles\n\n| Champ | Règle |\n|---|---|\n| IBAN | Le système refuse un IBAN de moins de 14 caractères. |\n"
+
+
+def _fake_docling(monkeypatch, fail=None):
+    """Faux paquet docling : mêmes noms que le vrai, sans modèle ni torch."""
+    created = []
+
+    class Converter:
+        def __init__(self, format_options=None):
+            created.append(format_options)
+
+        def convert(self, source):
+            if fail:
+                raise fail
+            return types.SimpleNamespace(document=_FakeDocument())
+
+    modules = {
+        "docling": types.ModuleType("docling"),
+        "docling.datamodel": types.ModuleType("docling.datamodel"),
+        "docling.datamodel.base_models": types.SimpleNamespace(
+            InputFormat=types.SimpleNamespace(PDF="pdf"), DocumentStream=lambda name, stream: (name, stream.read())
+        ),
+        "docling.datamodel.pipeline_options": types.SimpleNamespace(
+            PdfPipelineOptions=lambda **kw: types.SimpleNamespace(**kw), RapidOcrOptions=lambda **kw: types.SimpleNamespace(**kw)
+        ),
+        "docling.document_converter": types.SimpleNamespace(
+            DocumentConverter=Converter, PdfFormatOption=lambda pipeline_options: pipeline_options
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    qa_docs._docling_converter.cache_clear()
+    return created
+
+
+def test_docling_reads_the_document_with_its_tables_and_ocr_settings(monkeypatch):
+    created = _fake_docling(monkeypatch)
+    monkeypatch.setenv("DOCLING_ARTIFACTS_PATH", "/opt/modeles")
+    monkeypatch.setattr(qa_docs, "_pdf_pages", lambda data: (2, 1))
+    text, meta = qa_docs.read_document(_settings(), "regles.pdf", b"%PDF-faux")
+    assert "| IBAN | Le système refuse un IBAN" in text
+    assert meta == {"reader": "docling", "ocr": True, "pages": 2, "tables": 1, "fallback": ""}
+    options = created[0]["pdf"]
+    assert options.do_ocr is True and options.do_table_structure is True and options.artifacts_path == "/opt/modeles"
+    assert options.ocr_options.lang == ["latin"]
+    # OCR coupé par réglage : Docling lit toujours, sans reconnaissance de caractères.
+    qa_docs._docling_converter.cache_clear()
+    _, meta = qa_docs.read_document(_settings(qa_ocr=False), "regles.pdf", b"%PDF-faux")
+    assert meta["reader"] == "docling" and meta["ocr"] is False and created[-1]["pdf"].do_ocr is False
+    assert qa_docs.ocr_languages(("fr", "en")) == ["latin"] and qa_docs.ocr_languages(("el", "en")) == ["iso:el"]
+    qa_docs._docling_converter.cache_clear()
+
+
+def test_markdown_never_goes_through_docling_and_simple_reading_takes_over(monkeypatch):
+    _fake_docling(monkeypatch, fail=RuntimeError("fichier refusé"))
+    text, meta = qa_docs.read_document(_settings(), "spec.md", SPEC.encode())
+    assert meta["reader"] == "simple" and meta["fallback"] == "" and text.startswith("# Portail client")
+    html = b"<html><head><style>p{}</style></head><body><h2>Connexion</h2><p>Le mot de passe compte au moins 12 caract&egrave;res.</p><ul><li>Blocage apr&egrave;s 5 &eacute;checs</li></ul></body></html>"
+    text, meta = qa_docs.read_document(_settings(), "page.html", html)
+    assert meta["reader"] == "simple" and "RuntimeError" in meta["fallback"]
+    assert "## Connexion" in text and "au moins 12 caractères" in text and "- Blocage après 5 échecs" in text and "p{}" not in text
+    with pytest.raises(qa_docs.DocumentError, match="PowerPoint"):
+        qa_docs.read_document(_settings(), "diapos.pptx", b"PK-faux")
+    qa_docs._docling_converter.cache_clear()
+    # Docling coupé par réglage ou absent du worker : lecture simple, et le suivi dit pourquoi.
+    _, meta = qa_docs.read_document(_settings(qa_docling=False), "page.html", html)
+    assert meta == {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": ""}
+    for name in [name for name in sys.modules if name.startswith("docling")]:
+        monkeypatch.setitem(sys.modules, name, None)
+    _, meta = qa_docs.read_document(_settings(), "page.html", html)
+    assert meta["reader"] == "simple" and "pas installé" in meta["fallback"]
+    qa_docs._docling_converter.cache_clear()
+
+
+def test_unreadable_and_oversized_documents_are_refused_clearly(monkeypatch):
+    _fake_docling(monkeypatch)
+    monkeypatch.setattr(_FakeDocument, "export_to_markdown", lambda self, image_placeholder="": "  \n")
+    monkeypatch.setattr(qa_docs, "_pdf_pages", lambda data: (3, 3))
+    with pytest.raises(qa_docs.DocumentError, match="pas de texte lisible, même par reconnaissance"):
+        qa_docs.read_document(_settings(), "scan.pdf", b"%PDF-faux")
+    with pytest.raises(qa_docs.DocumentError, match="3 pages : la limite est de 2"):
+        qa_docs.read_document(_settings(qa_max_pages=2), "scan.pdf", b"%PDF-faux")
+    qa_docs._docling_converter.cache_clear()
+
+
+def test_a_table_is_never_cut_inside_a_row_and_keeps_its_header():
+    header = "| Code | Règle |\n|---|---|\n"
+    rows = [f"| R{n:03d} | Le système contrôle la valeur numéro {n} avant d'accepter la demande. |" for n in range(60)]
+    section = qa_docs.DocSection(id="t", index=0, title="Table des règles", text="Introduction.\n\n" + header + "\n".join(rows))
+    chunks = qa_docs.chunk_section("d", "regles.pdf", "spec", section)
+    tables = [chunk.text for chunk in chunks if "| R" in chunk.text]
+    assert len(tables) > 2 and all(len(text) <= qa_docs.CHUNK_CHARS * 1.5 for text in tables)
+    found = []
+    for text in tables:
+        lines = [line for line in text.splitlines() if line.startswith("|")]
+        assert lines[0] == "| Code | Règle |" and lines[1] == "|---|---|", "l'en-tête est répété dans chaque morceau"
+        assert all(line.endswith("|") for line in lines), "aucune ligne coupée"
+        found += lines[2:]
+    assert found == rows

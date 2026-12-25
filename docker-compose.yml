@@ -22,6 +22,14 @@ x-app-env: &app-env
   # Agent QA : alias d'embeddings de la passerelle, seulement si EMBEDDING_MODEL est renseigné
   # (sinon la recherche dans les documents reste lexicale).
   EMBEDDING_MODEL: ${EMBEDDING_MODEL:+openai/spec-embedder}
+  # Agent QA : passages des documents dans pgvector (base de l'application), lecture par Docling,
+  # reconnaissance de caractères, et taille sous laquelle la spécification est lue en un seul appel.
+  QA_DATABASE_URL: ${QA_DATABASE_URL:-postgresql://specagent:specagent@postgres:5432/specagent}
+  QA_SINGLE_PASS_MAX_CHARS: ${QA_SINGLE_PASS_MAX_CHARS:-20000}
+  QA_DOCLING: ${QA_DOCLING:-true}
+  QA_OCR: ${QA_OCR:-true}
+  QA_OCR_LANGUAGES: ${QA_OCR_LANGUAGES:-fr,en}
+  QA_MAX_PAGES: ${QA_MAX_PAGES:-500}
   LLM_MODEL_LABEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
   LLM_MODEL_INDEX_LABEL: ${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
   LLM_MODEL_REVIEW_LABEL: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
@@ -115,8 +123,9 @@ x-hardened: &hardened
   security_opt: ["no-new-privileges:true"]
 
 services:
+  # Image officielle de pgvector : PostgreSQL 15 avec l'extension vector (passages de l'Agent QA).
   postgres:
-    image: postgres:15.6
+    image: pgvector/pgvector:pg15
     command: postgres -c 'max_connections=200'
     environment:
       POSTGRES_USER: hatchet
@@ -181,7 +190,7 @@ services:
 
   # Crée les bases de l'API, de LiteLLM et de Langfuse dans le Postgres partagé (rejouable).
   db-init:
-    image: postgres:15.6
+    image: pgvector/pgvector:pg15
     depends_on:
       postgres:
         condition: service_healthy
@@ -381,6 +390,8 @@ services:
     build: .
     image: spec-agent:local
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       hatchet-token:
         condition: service_completed_successfully
       s3-init:

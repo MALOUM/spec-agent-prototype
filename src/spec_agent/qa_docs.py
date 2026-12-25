@@ -6,22 +6,41 @@ Un document devient du texte Markdown, découpé deux fois :
 - en **passages** d'une page d'écran environ, unité de la recherche (`qa_rag`). Chaque passage
   garde le chemin de ses titres : c'est ce qui lui donne son contexte une fois sorti du document.
 
-Formats lus : Markdown et texte brut, Word (.docx), PDF (texte seulement, sans mise en page).
+Formats lus : Markdown et texte brut, Word (.docx), PDF, PowerPoint (.pptx), HTML.
+
+Les PDF, Word, PowerPoint et HTML sont lus par **Docling** quand il est installé (extra
+`docling` du paquet, présent dans l'image Docker) : titres, listes, ordre de lecture et tableaux
+sont conservés, et les pages sans couche de texte (documents numérisés) sont lues par
+reconnaissance de caractères (RapidOCR). Sans Docling, ou s'il échoue sur un document, la
+lecture simple prend le relais (texte seul pour les PDF) et le suivi le dit. Markdown et texte
+brut sont déjà du texte : ils sont lus tels quels.
 """
 
 from __future__ import annotations
 
 import hashlib
+import html.parser
 import io
+import logging
+import os
 import re
 from dataclasses import asdict, dataclass
+from functools import lru_cache
+from typing import Any
 
+from .config import Settings
 from .template import slugify
+
+log = logging.getLogger(__name__)
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^(```|~~~)")
 
-SUPPORTED_EXTENSIONS = (".md", ".markdown", ".txt", ".docx", ".pdf")
+SUPPORTED_EXTENSIONS = (".md", ".markdown", ".txt", ".docx", ".pdf", ".pptx", ".html", ".htm")
+# Formats confiés à Docling quand il est disponible.
+DOCLING_EXTENSIONS = (".pdf", ".docx", ".pptx", ".html", ".htm")
+# Langues à alphabet latin : un seul modèle de reconnaissance de caractères les lit toutes.
+_LATIN_LANGUAGES = frozenset("fr en es de it pt nl ca da sv no fi pl cs ro hu tr".split())
 # Une section sans titre exploitable (PDF, texte brut) est découpée à cette taille.
 FALLBACK_SECTION_CHARS = 6000
 CHUNK_CHARS = 1200
@@ -119,29 +138,184 @@ def _pdf_to_text(data: bytes) -> str:
     except Exception as exc:
         raise DocumentError("PDF illisible ou protégé : exportez-le sans mot de passe et rechargez-le.") from exc
     if not any(pages):
-        raise DocumentError("Ce PDF ne contient pas de texte (pages scannées ?). Chargez une version texte.")
+        raise DocumentError(
+            "Ce PDF ne contient pas de texte (pages numérisées) et la reconnaissance de caractères "
+            "n'est pas disponible sur ce worker. Chargez une version texte."
+        )
     return "\n\n".join(f"## Page {number}\n\n{text}" for number, text in enumerate(pages, 1) if text)
 
 
-def to_markdown(filename: str, data: bytes) -> str:
-    """Texte Markdown d'un document chargé. Lève `DocumentError` s'il est illisible ou vide."""
+class _HtmlText(html.parser.HTMLParser):
+    """Lecture simple d'une page HTML : titres, paragraphes, listes et lignes de tableau."""
+
+    _SKIP = {"script", "style", "head", "noscript", "template"}
+    _BLOCK = {"p", "div", "section", "article", "br", "tr", "table", "ul", "ol", "header", "footer", "main"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIP:
+            self._skip += 1
+        elif re.fullmatch(r"h[1-6]", tag):
+            self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag == "li":
+            self.parts.append("\n- ")
+        elif tag in ("td", "th"):
+            self.parts.append(" | ")
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP:
+            self._skip = max(self._skip - 1, 0)
+        elif re.fullmatch(r"h[1-6]", tag) or tag in ("p", "table", "ul", "ol"):
+            self.parts.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def _decode(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def _html_to_markdown(data: bytes) -> str:
+    parser = _HtmlText()
+    parser.feed(_decode(data))
+    lines = [line.strip() for line in "".join(parser.parts).splitlines()]
+    return "\n".join(lines)
+
+
+def _simple_text(filename: str, data: bytes) -> str:
     name = filename.lower()
     if name.endswith(".docx"):
-        text = _docx_to_markdown(data)
-    elif name.endswith(".pdf"):
-        text = _pdf_to_text(data)
-    elif name.endswith((".md", ".markdown", ".txt")):
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = data.decode("latin-1")
-    else:
-        raise DocumentError(f"Format non pris en charge : {filename}. Formats lus : Markdown, texte, Word (.docx), PDF.")
+        return _docx_to_markdown(data)
+    if name.endswith(".pdf"):
+        return _pdf_to_text(data)
+    if name.endswith((".html", ".htm")):
+        return _html_to_markdown(data)
+    if name.endswith(".pptx"):
+        raise DocumentError(
+            "La lecture des fichiers PowerPoint demande Docling, qui n'est pas disponible sur ce worker. "
+            "Exportez la présentation en PDF et rechargez-la."
+        )
+    if name.endswith((".md", ".markdown", ".txt")):
+        return _decode(data)
+    raise DocumentError(
+        f"Format non pris en charge : {filename}. Formats lus : Markdown, texte, Word (.docx), PDF, PowerPoint (.pptx), HTML."
+    )
+
+
+def _finish(filename: str, text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
     text = re.sub(r"\n{4,}", "\n\n\n", text).strip()
     if len(text) < 40:
         raise DocumentError(f"Le document « {filename} » est vide ou presque : rien à analyser.")
     return text
+
+
+def to_markdown(filename: str, data: bytes) -> str:
+    """Texte Markdown d'un document par la lecture simple. Lève `DocumentError` s'il est illisible ou vide."""
+    return _finish(filename, _simple_text(filename, data))
+
+
+# -- lecture par Docling ----------------------------------------------------------
+
+
+class DoclingUnavailable(RuntimeError):
+    """Docling n'est pas installé sur ce worker."""
+
+
+def ocr_languages(codes: tuple[str, ...]) -> list[str]:
+    """Langue donnée à RapidOCR, qui n'en lit qu'une par passage : le modèle « latin » couvre le
+    français, l'anglais et les autres langues à alphabet latin ; sinon la première langue demandée."""
+    if not codes or all(code in _LATIN_LANGUAGES for code in codes):
+        return ["latin"]
+    return [f"iso:{codes[0]}"]
+
+
+@lru_cache(maxsize=2)
+def _docling_converter(ocr: bool, languages: tuple[str, ...]) -> Any:
+    """Convertisseur Docling (modèles chargés une fois par processus)."""
+    try:
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+    except ImportError as exc:
+        raise DoclingUnavailable(str(exc)) from exc
+    options = PdfPipelineOptions(do_ocr=ocr, do_table_structure=True)
+    # Modèles téléchargés à la construction de l'image : aucun téléchargement à l'exécution.
+    artifacts = os.environ.get("DOCLING_ARTIFACTS_PATH", "").strip()
+    if artifacts:
+        options.artifacts_path = artifacts
+    if ocr:
+        options.ocr_options = RapidOcrOptions(lang=ocr_languages(languages))
+    return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
+
+
+def _docling_to_markdown(settings: Settings, filename: str, data: bytes) -> tuple[str, dict]:
+    converter = _docling_converter(settings.qa_ocr, settings.qa_ocr_languages)
+    from docling.datamodel.base_models import DocumentStream
+
+    result = converter.convert(DocumentStream(name=filename, stream=io.BytesIO(data)))
+    document = result.document
+    markdown = document.export_to_markdown(image_placeholder="")
+    return markdown, {"pages": len(getattr(document, "pages", None) or {}), "tables": len(getattr(document, "tables", None) or [])}
+
+
+def _pdf_pages(data: bytes) -> tuple[int, int]:
+    """(pages, pages sans couche de texte) d'un PDF ; (0, 0) s'il ne se laisse pas ouvrir ici."""
+    try:
+        from pypdf import PdfReader
+
+        pages = PdfReader(io.BytesIO(data)).pages
+        return len(pages), sum(1 for page in pages if not (page.extract_text() or "").strip())
+    except Exception:  # noqa: BLE001 - simple décompte : Docling dira si le fichier est illisible
+        return 0, 0
+
+
+def read_document(settings: Settings, filename: str, data: bytes) -> tuple[str, dict]:
+    """Texte Markdown d'un document et la façon dont il a été lu.
+
+    Rend `(texte, {"reader": "docling" | "simple", "ocr": bool, "pages", "tables", "fallback"})`.
+    `fallback` dit pourquoi la lecture simple a remplacé Docling. Lève `DocumentError` si le
+    document est illisible, vide ou trop long."""
+    name = filename.lower()
+    meta: dict = {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": ""}
+    scanned = 0
+    if name.endswith(".pdf"):
+        meta["pages"], scanned = _pdf_pages(data)
+        if meta["pages"] > settings.qa_max_pages:
+            raise DocumentError(
+                f"Le document « {filename} » compte {meta['pages']} pages : la limite est de {settings.qa_max_pages}. "
+                "Chargez-le en plusieurs parties."
+            )
+    text = ""
+    if settings.qa_docling and name.endswith(DOCLING_EXTENSIONS):
+        try:
+            text, info = _docling_to_markdown(settings, filename, data)
+            meta.update(reader="docling", pages=info["pages"] or meta["pages"], tables=info["tables"])
+            meta["ocr"] = bool(settings.qa_ocr and scanned)
+        except DoclingUnavailable:
+            meta["fallback"] = "Docling n'est pas installé sur ce worker"
+        except Exception as exc:  # noqa: BLE001 - un document que Docling refuse reste lisible simplement
+            log.warning("Docling a échoué sur %s (%s: %s).", filename, type(exc).__name__, " ".join(str(exc).split())[:300])
+            meta["fallback"] = f"Docling a échoué ({type(exc).__name__})"
+        if meta["reader"] == "docling" and len(text.strip()) < 40:
+            raise DocumentError(
+                f"Le document « {filename} » ne contient pas de texte lisible"
+                + (", même par reconnaissance de caractères." if settings.qa_ocr else " (reconnaissance de caractères désactivée).")
+            )
+    if meta["reader"] != "docling":
+        text = _simple_text(filename, data)
+    return _finish(filename, text), meta
 
 
 # -- sections -------------------------------------------------------------------
@@ -172,6 +346,31 @@ def section_level(markdown: str) -> int:
     return 0
 
 
+def _is_table(paragraph: str) -> bool:
+    lines = paragraph.splitlines()
+    return len(lines) >= 2 and all(line.lstrip().startswith("|") for line in lines)
+
+
+def _split_table(table: str, limit: int) -> list[str]:
+    """Coupe un tableau Markdown entre deux lignes, jamais au milieu d'une, et répète son en-tête."""
+    lines = table.splitlines()
+    separator = len(lines) > 1 and re.fullmatch(r"\s*\|[\s:|-]+\|?\s*", lines[1]) is not None
+    header = lines[:2] if separator else []
+    rows = lines[2:] if separator else lines
+    parts: list[str] = []
+    current: list[str] = []
+    size = sum(len(line) + 1 for line in header)
+    for row in rows:
+        if current and size + len(row) + 1 > limit:
+            parts.append("\n".join(header + current))
+            current, size = [], sum(len(line) + 1 for line in header)
+        current.append(row)
+        size += len(row) + 1
+    if current:
+        parts.append("\n".join(header + current))
+    return parts
+
+
 def _split_by_size(text: str, limit: int) -> list[str]:
     parts: list[str] = []
     current: list[str] = []
@@ -179,6 +378,12 @@ def _split_by_size(text: str, limit: int) -> list[str]:
     for paragraph in re.split(r"\n\s*\n", text):
         paragraph = paragraph.strip()
         if not paragraph:
+            continue
+        if len(paragraph) > limit and _is_table(paragraph):
+            if current:
+                parts.append("\n\n".join(current))
+                current, size = [], 0
+            parts += _split_table(paragraph, limit)
             continue
         while len(paragraph) > limit:  # paragraphe géant (texte sans retour à la ligne)
             cut = paragraph.rfind(" ", 0, limit)

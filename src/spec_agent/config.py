@@ -55,6 +55,17 @@ class Settings:
     review_reasoning_coherence: str = "low"
     # Agent QA : modèle d'embeddings de la recherche dans les documents (vide : recherche lexicale seule).
     embedding_model: str = ""
+    # Agent QA : base PostgreSQL (extension pgvector) où sont rangés les passages des documents.
+    qa_database_url: str = ""
+    # Jusqu'à cette taille (caractères), la spécification est lue en un seul appel ; au-delà,
+    # elle est lue par parties puis les exigences relevées sont consolidées.
+    qa_single_pass_max_chars: int = 20_000
+    # Lecture des PDF, Word, PowerPoint et HTML par Docling (sinon lecture simple).
+    qa_docling: bool = True
+    # Reconnaissance de caractères sur les pages sans couche de texte.
+    qa_ocr: bool = True
+    qa_ocr_languages: tuple[str, ...] = ("fr", "en")
+    qa_max_pages: int = 500
 
     def label_of(self, model: str) -> str:
         """Vrai modèle derrière un alias du proxy, pour les traces."""
@@ -102,6 +113,12 @@ def load_settings() -> Settings:
         review_reasoning_citations=_env("REVIEW_REASONING_CITATIONS", "low").lower(),
         review_reasoning_coherence=_env("REVIEW_REASONING_COHERENCE", "low").lower(),
         embedding_model=_env("EMBEDDING_MODEL"),
+        qa_database_url=_env("QA_DATABASE_URL"),
+        qa_single_pass_max_chars=int(_env("QA_SINGLE_PASS_MAX_CHARS", "20000")),
+        qa_docling=_env("QA_DOCLING", "true").lower() not in ("0", "false", "no"),
+        qa_ocr=_env("QA_OCR", "true").lower() not in ("0", "false", "no"),
+        qa_ocr_languages=tuple(code.strip().lower() for code in _env("QA_OCR_LANGUAGES", "fr,en").split(",") if code.strip()),
+        qa_max_pages=int(_env("QA_MAX_PAGES", "500")),
     )
 
 

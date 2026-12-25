@@ -22,10 +22,16 @@ dependencies = [
     "python-docx>=1.1",
     "pypdf>=5",
     "numpy>=1.26",
+    # Agent QA : passages des documents dans PostgreSQL (extension pgvector).
+    "psycopg[binary]>=3.2,<4",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "fakeredis>=2.26"]
+# Agent QA : lecture des PDF, Word, PowerPoint et HTML avec leur structure et leurs tableaux,
+# reconnaissance de caractères par RapidOCR. Lourd (torch) : installé dans l'image Docker, pas
+# pour les tests unitaires. Sans lui, la lecture simple prend le relais.
+docling = ["docling[rapidocr]>=2.60,<3", "onnxruntime>=1.18"]
 
 [project.scripts]
 spec-agent = "spec_agent.cli:main"
