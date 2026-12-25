@@ -1,0 +1,137 @@
+# Feature Specification: Agent QA, ingestion Docling, passages dans pgvector, extraction selon la taille
+
+**Feature Branch**: `claude/project-thread-mt4vxs`
+**Created**: 2026-12-25
+**Status**: Draft
+**Input**: User description: "Je veux utiliser docling et pgvector sur QA. Ingest met les chunk et pour l'extraction c'est soit single pass si inférieur à un seuil sinon map reduce"
+
+## User Scenarios & Testing *(mandatory)*
+
+### User Story 1 - Extraire les exigences d'un document court en un seul passage (Priority: P1)
+
+Un testeur charge une spécification courte. L'agent lit le document entier d'un coup et en relève toutes les exigences : il voit l'ensemble, donc il ne produit pas de doublons entre sections et comprend les renvois d'un chapitre à l'autre.
+
+**Why this priority**: c'est le cas le plus fréquent et celui où la qualité progresse le plus (une seule lecture, pas de découpage arbitraire). C'est aussi le plus rapide et le moins cher.
+
+**Independent Test**: charger un document sous le seuil, lancer l'extraction, constater dans le suivi qu'un seul appel d'extraction a eu lieu et que chaque exigence garde sa section d'origine et sa citation.
+
+**Acceptance Scenarios**:
+
+1. **Given** une spécification dont la taille est sous le seuil, **When** la campagne est créée, **Then** les exigences sont extraites en un seul passage et le suivi indique « un seul passage ».
+2. **Given** une extraction en un seul passage, **When** elle se termine, **Then** chaque exigence porte sa section d'origine et un extrait exact retrouvé dans le document.
+3. **Given** un document sous le seuil mais dont la réponse du modèle arrive coupée, **When** l'extraction s'en aperçoit, **Then** elle bascule seule sur le mode découpé, sans échec ni relance manuelle.
+
+---
+
+### User Story 2 - Extraire les exigences d'un document long par découpage puis consolidation (Priority: P1)
+
+Un testeur charge une spécification longue. L'agent lit chaque partie séparément (étape « map »), puis consolide le tout (étape « reduce ») : il fusionne les exigences répétées d'une partie à l'autre, garde la formulation la plus complète et numérote le résultat dans l'ordre du document.
+
+**Why this priority**: sans ce mode, un document long ne passe pas (réponse coupée) ou donne des doublons. Les deux modes ensemble couvrent toutes les tailles de document.
+
+**Independent Test**: charger un document au-dessus du seuil, constater dans le suivi les lectures par partie puis la consolidation, et vérifier qu'une règle écrite dans deux chapitres ne donne qu'une exigence, qui cite ses deux sources.
+
+**Acceptance Scenarios**:
+
+1. **Given** une spécification au-dessus du seuil, **When** la campagne est créée, **Then** le document est lu par parties en parallèle, puis une consolidation produit la liste finale, et le suivi affiche les deux étapes.
+2. **Given** une même règle énoncée dans deux parties, **When** la consolidation passe, **Then** une seule exigence reste, avec la formulation la plus complète et les deux sections d'origine.
+3. **Given** une tâche interrompue au milieu des lectures, **When** elle est rejouée, **Then** les parties déjà lues ne sont pas relues.
+4. **Given** une consolidation qui échoue ou renvoie une réponse inexploitable, **When** l'extraction s'en aperçoit, **Then** elle garde les exigences des lectures par partie, dédoublonnées par programme, et le signale dans le suivi.
+
+---
+
+### User Story 3 - Lire fidèlement les documents chargés, tableaux compris (Priority: P2)
+
+Un testeur charge un PDF ou un document Word avec des titres, des tableaux et des listes. L'agent en garde la structure : les titres deviennent des sections, les tableaux restent des tableaux lisibles, l'ordre de lecture est respecté. Les règles écrites dans un tableau (seuils, droits par rôle) deviennent des exigences.
+
+**Why this priority**: aujourd'hui un PDF est lu comme du texte brut, les tableaux sont perdus, et avec eux des règles entières. La qualité de tout le reste dépend de cette lecture.
+
+**Independent Test**: charger un PDF contenant un tableau de règles, vérifier que le texte lu contient le tableau et qu'au moins une exigence en cite une ligne.
+
+**Acceptance Scenarios**:
+
+1. **Given** un PDF avec des titres et un tableau, **When** il est chargé, **Then** les sections suivent les titres du document et le tableau est conservé dans le texte lu.
+2. **Given** un document Word, PowerPoint, HTML, Markdown ou texte, **When** il est chargé, **Then** il est accepté et lu avec sa structure.
+3. **Given** un document que le lecteur avancé ne parvient pas à lire, **When** l'ingestion échoue sur ce lecteur, **Then** la lecture simple actuelle prend le relais et le suivi le signale ; si elle échoue aussi, la campagne s'arrête avec une cause lisible.
+
+---
+
+### User Story 4 - Chercher dans les passages enregistrés en base (Priority: P2)
+
+À l'ingestion, chaque document (spécification et documents de contexte) est découpé en passages, enregistrés en base avec leur vecteur, leur chemin de titres et leur document d'origine. L'affinage des exigences et l'écriture des cas de test cherchent dans ces passages. Ajouter un document de contexte ajoute ses passages sans recalculer les autres ; supprimer une campagne supprime les siens.
+
+**Why this priority**: c'est la demande explicite (passages dans la base vectorielle). Elle remplace l'index en fichiers, relu en entier à chaque recherche, par une recherche faite par la base, qui tient sur de gros documents.
+
+**Independent Test**: créer une campagne, vérifier que ses passages sont en base ; générer des cas de test et vérifier que les passages cités viennent de cette recherche ; supprimer la campagne et vérifier qu'il n'en reste aucun.
+
+**Acceptance Scenarios**:
+
+1. **Given** une campagne créée, **When** l'ingestion se termine, **Then** tous les passages de ses documents sont enregistrés, et le résumé de la campagne en donne le nombre et le mode de recherche.
+2. **Given** un document de contexte ajouté plus tard, **When** l'affinage démarre, **Then** seuls les passages du nouveau document sont calculés.
+3. **Given** un modèle d'embeddings absent ou en panne, **When** l'ingestion a lieu, **Then** les passages sont enregistrés sans vecteur, la recherche reste lexicale, et l'écran l'indique.
+4. **Given** une campagne supprimée, **When** la suppression est confirmée, **Then** ses passages ne sont plus en base.
+5. **Given** deux campagnes, **When** l'une cherche des passages, **Then** elle ne reçoit jamais ceux de l'autre.
+
+---
+
+### Edge Cases
+
+- Document exactement au seuil : traité en un seul passage (le seuil est inclus).
+- Document sans aucun titre : découpé par blocs de taille fixe, comme aujourd'hui.
+- PDF numérisé (images sans texte) : la reconnaissance de caractères n'est pas activée par défaut ; la campagne s'arrête avec le message « document sans texte lisible ».
+- Très gros document (plusieurs centaines de pages) : la lecture avancée peut prendre plusieurs minutes ; le suivi affiche l'avancement et la tâche ne dépasse pas son délai.
+- Campagnes créées avant cette évolution : elles restent consultables ; leur index est reconstruit en base à la première opération qui en a besoin.
+- Plus de 400 exigences après consolidation : la liste est limitée à 400, comme aujourd'hui, et le suivi le dit.
+
+## Requirements *(mandatory)*
+
+### Functional Requirements
+
+- **FR-001**: L'ingestion MUST lire les documents chargés avec un lecteur qui conserve la structure : titres, listes, tableaux, ordre de lecture.
+- **FR-002**: L'ingestion MUST accepter au moins PDF, Word (.docx), PowerPoint (.pptx), HTML, Markdown et texte.
+- **FR-003**: Si la lecture avancée échoue, l'ingestion MUST essayer la lecture simple actuelle et le signaler ; si les deux échouent, la campagne MUST s'arrêter avec une cause lisible, sans relance automatique.
+- **FR-004**: L'ingestion MUST découper chaque document en passages qui suivent sa structure, chacun avec son chemin de titres, sa section, son document, son rôle (spécification ou contexte) et sa position.
+- **FR-005**: L'ingestion MUST enregistrer les passages en base, avec leur vecteur quand un modèle d'embeddings est configuré, et sans vecteur sinon.
+- **FR-006**: La recherche de passages MUST se faire en base, limitée à la campagne, et rester hybride (sens et mots) avec reformulation, fusion des classements et reclassement, comme aujourd'hui.
+- **FR-007**: L'ajout d'un document MUST ne calculer que ses propres passages ; la suppression d'une campagne MUST supprimer tous les siens.
+- **FR-008**: L'extraction MUST mesurer la taille de la spécification et choisir : un seul passage si elle est inférieure ou égale au seuil, découpage puis consolidation sinon.
+- **FR-009**: Le seuil MUST être réglable sans toucher au code. Valeur proposée : 20 000 caractères (environ 8 pages denses).
+- **FR-010**: En un seul passage, l'agent MUST recevoir le document entier et rendre toutes les exigences avec section d'origine et citation exacte.
+- **FR-011**: En mode découpé, l'agent MUST lire les parties en parallèle, puis une consolidation MUST fusionner les exigences répétées, garder toutes leurs sources et numéroter dans l'ordre du document.
+- **FR-012**: La consolidation MUST NOT inventer d'exigence ni modifier une citation : elle ne fait que fusionner, choisir une formulation et ordonner. Un contrôle par programme MUST vérifier que chaque exigence finale vient d'au moins une exigence lue.
+- **FR-013**: Si la réponse d'un seul passage arrive coupée, l'extraction MUST basculer sur le mode découpé. Si la consolidation échoue, l'extraction MUST garder le résultat des lectures, dédoublonné par programme.
+- **FR-014**: Le suivi en direct et le résumé de la campagne MUST indiquer le mode d'extraction utilisé, le nombre de passages enregistrés et le mode de recherche.
+- **FR-015**: Les parties déjà lues MUST être gardées quand la tâche est rejouée.
+- **FR-016**: Le parcours complet MUST continuer de fonctionner sans aucune clé, avec le faux modèle.
+
+### Key Entities
+
+- **Document** : fichier chargé dans une campagne, avec son rôle (spécification ou contexte), son texte structuré et ses sections.
+- **Passage** : morceau d'un document, rattaché à une campagne, un document et une section ; porte son texte, son chemin de titres, sa position et, s'il existe, son vecteur.
+- **Exigence** : ce que l'agent relève ; porte une ou plusieurs sources (section et citation). Après consolidation, une exigence fusionnée garde les sources de toutes celles qu'elle remplace.
+- **Mode d'extraction** : « un seul passage » ou « découpage puis consolidation », enregistré avec la campagne.
+
+## Success Criteria *(mandatory)*
+
+### Measurable Outcomes
+
+- **SC-001**: Un document sous le seuil donne ses exigences avec un seul appel d'extraction au modèle.
+- **SC-002**: La spécification de 88 000 caractères qui échouait le 23 décembre donne ses exigences sans échec ni relance, avec moins de 5 % de doublons relevés à la relecture.
+- **SC-003**: Sur un PDF de test contenant un tableau de règles, au moins une exigence cite une ligne du tableau (aucune aujourd'hui).
+- **SC-004**: Ajouter un document de contexte ne recalcule aucun passage déjà enregistré.
+- **SC-005**: Après suppression d'une campagne, il reste zéro passage de cette campagne en base.
+- **SC-006**: La recherche de passages pour une exigence répond en moins de 2 secondes sur une campagne de 5 000 passages, hors appels au modèle.
+- **SC-007**: Le parcours complet de la CI reste vert, sans clé de modèle.
+
+## Assumptions
+
+- **Outils imposés par la demande** : Docling pour la lecture des documents, pgvector pour les passages. Le reste (découpage, tables, index) relève du plan.
+- « Ingest met les chunk » est lu ainsi : l'ingestion découpe les documents et enregistre les passages dans pgvector, pour la spécification comme pour les documents de contexte.
+- « Single pass » : un seul appel au modèle avec le document entier. « Map reduce » : une lecture par partie (map), puis une consolidation par le modèle (reduce). La consolidation est donc un appel au modèle, pas seulement un dédoublonnage par programme.
+- Le seuil se compare à la taille du texte de la spécification seule, pas des documents de contexte. 20 000 caractères est proposé parce qu'une section dense donne environ une exigence pour 160 caractères : au-delà, la réponse d'un seul passage risque de dépasser la limite de sortie du modèle.
+- Les passages sont enregistrés dans le Postgres de la pile, dans la base de l'application, avec l'extension pgvector. Le worker y écrit, ce qui est nouveau : jusqu'ici seul l'API utilisait cette base.
+- Sans modèle d'embeddings configuré, la recherche lexicale se fait aussi en base.
+- La reconnaissance de caractères (documents numérisés) est hors périmètre : elle alourdit beaucoup l'image et le temps de lecture. Elle pourra s'activer plus tard par un réglage.
+- Les images et schémas des documents ne sont pas interprétés.
+- L'écran change peu : formats acceptés au dépôt, mode d'extraction et nombre de passages affichés. La génération des cas de test et l'envoi vers Xray ne changent pas.
+- Docling alourdit l'image du worker (modèles d'analyse de mise en page) et rend l'ingestion d'un gros PDF plus lente que la lecture actuelle.
