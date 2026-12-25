@@ -89,6 +89,13 @@ def test_chunks_are_written_read_back_and_replaced(store):
     assert loaded[0].chunk == spec[0] and loaded[0].digest == spec[0].digest
     assert [item.embedded for item in loaded] == [True] * len(spec) + [False] * len(context)
     assert store.vectors("c1", "m1")[spec[0].digest] == [1.0, 0.0, 0.0] and store.vectors("c1", "autre") == {}
+    # La phrase de contexte d'un passage est gardée avec lui et compte dans ses mots.
+    spec[1].context = "Durée de la session du portail client."
+    _write(store, "c1", spec)
+    again = {item.chunk.id: item for item in store.load("c1")}
+    assert again[spec[1].id].chunk.context == spec[1].context and again[spec[1].id].digest == spec[1].digest
+    assert again[spec[0].id].chunk.context == ""
+    assert store.search_words("c1", ["duree", "portail"], 5)[0] == ("spec", 1)
     _write(store, "c1", spec[:1])
     assert store.count("c1") == 1 + len(context)
     store.keep_documents("c1", ["ctx"])

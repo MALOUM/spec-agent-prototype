@@ -326,6 +326,11 @@ def campaign(mock_llm, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "mock")
     monkeypatch.setenv("EMBEDDING_MODEL", "openai/mock-embed")
     monkeypatch.setenv("PROMPT_CACHE", "false")
+    # Une lecture par partie et pas de phrase de contexte : ces tests comptent les appels au modèle.
+    # Les lectures répétées et les phrases de contexte ont leurs tests dans `test_qa_extract.py`
+    # et `test_qa_ingest.py`, avec les réglages par défaut.
+    monkeypatch.setenv("QA_EXTRACT_PASSES", "1")
+    monkeypatch.setenv("QA_CHUNK_CONTEXT", "false")
     storage = MemoryStorage()
     storage.put_text("qa/c1/documents/spec/original.md", SPEC)
     storage.put_text("qa/c1/documents/ctx/original.md", CONTEXT)

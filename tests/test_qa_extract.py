@@ -21,12 +21,13 @@ L'utilisateur se connecte avec son adresse électronique et son mot de passe. Ap
 
 
 def test_mode_follows_the_size_of_the_specification():
-    assert qa_extract.choose_mode(40_000, 40_000, 400_000) == "single_pass"
-    assert qa_extract.choose_mode(40_001, 40_000, 400_000) == "in_context"
-    assert qa_extract.choose_mode(400_000, 40_000, 400_000) == "in_context"
-    assert qa_extract.choose_mode(400_001, 40_000, 400_000) == "map_reduce"
+    assert qa_extract.choose_mode(40_000, 40_000, 250_000) == "single_pass"
+    assert qa_extract.choose_mode(40_001, 40_000, 250_000) == "in_context"
+    assert qa_extract.choose_mode(250_000, 40_000, 250_000) == "in_context"
+    assert qa_extract.choose_mode(250_001, 40_000, 250_000) == "map_reduce"
     assert qa_extract.choose_mode(0, 40_000) == "single_pass" and qa_extract.choose_mode(50_000, 40_000) == "map_reduce"
-    assert _settings().qa_single_pass_max_chars == 40_000 and _settings().qa_context_max_chars == 400_000
+    assert _settings().qa_single_pass_max_chars == 40_000 and _settings().qa_context_max_chars == 250_000
+    assert _settings().qa_extract_passes == 2 and _settings().qa_chunk_context is True
 
 
 def test_a_short_specification_is_read_in_one_call(campaign, monkeypatch):  # noqa: F811
@@ -38,8 +39,8 @@ def test_a_short_specification_is_read_in_one_call(campaign, monkeypatch):  # no
     assert calls == ["extraction des exigences"], "un seul appel au modèle pour un document sous le seuil"
     data = storage.get_json("qa/c1/requirements.json")
     assert data["extraction"] == {
-        "mode": "single_pass", "chars": data["extraction"]["chars"], "threshold": 40_000,
-        "groups": 0, "rechecked": 0, "candidates": 6, "merged": 0, "fallback": "",
+        "mode": "single_pass", "chars": data["extraction"]["chars"], "threshold": 40_000, "passes": 1,
+        "groups": 0, "rechecked": 0, "recovered": 0, "candidates": 6, "merged": 0, "fallback": "",
     }
     assert 0 < data["extraction"]["chars"] <= 40_000 and summary["extraction_mode"] == "single_pass"
     assert {r["source"]["section_id"] for r in data["requirements"]} == {"connexion", "virements", "historique"}
@@ -196,8 +197,10 @@ def test_the_first_part_is_read_alone_so_the_others_find_the_document_in_cache(m
     monkeypatch.setattr(qa.group_sections, "__defaults__", (400,))
     from test_qa import MemoryStorage
 
-    found, usage, groups, rechecked = qa._map(_settings(), MemoryStorage(), "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français", in_context=True)
-    assert groups == 5 and len(found) == 5 and usage == {"inputTokens": 5} and rechecked == 0
+    found, usage, tally = qa._map(
+        _settings(qa_extract_passes=1), MemoryStorage(), "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français", in_context=True
+    )
+    assert tally == {"groups": 5, "rechecked": 0, "recovered": 0} and len(found) == 5 and usage == {"inputTokens": 5}
     assert seen[0] == ("s0", 0, True), "le premier appel part seul et écrit le cache"
     assert all(context for _, _, context in seen) and max(count for _, count, _ in seen[1:]) >= 1, "les suivants partent en parallèle"
 
@@ -222,14 +225,15 @@ def test_a_part_without_any_requirement_is_read_once_more(monkeypatch):
     from test_qa import MemoryStorage
 
     storage = MemoryStorage()
-    found, usage, groups, rechecked = qa._map(_settings(), storage, "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français")
-    assert groups == 3 and rechecked == 1
+    settings = _settings(qa_extract_passes=1)
+    found, usage, tally = qa._map(settings, storage, "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français")
+    assert tally == {"groups": 3, "rechecked": 1, "recovered": 0}
     assert [call for call in calls if call[0] == "a"] == [("a", ""), ("a", qa_extract.RECHECK_NOTE)], "la longue partie vide est relue une fois"
     assert [call for call in calls if call[0] == "b"] == [("b", "")], "une courte partie vide n'est pas relue"
     assert [item["statement"] for item in found] == ["Règle retrouvée à la relecture", "Règle"] and usage == {"inputTokens": 4}
     # Rejouée, la tâche ne redemande rien : les parties lues sont gardées, relecture comprise.
     calls.clear()
-    again = qa._map(_settings(), storage, "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français")
+    again = qa._map(settings, storage, "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français")
     assert calls == [] and again[0] == found
 
 
@@ -358,7 +362,7 @@ def test_docling_reads_the_document_with_its_tables_and_ocr_settings(monkeypatch
     monkeypatch.setattr(qa_docs, "_pdf_pages", lambda data: (2, 1))
     text, meta = qa_docs.read_document(_settings(), "regles.pdf", b"%PDF-faux")
     assert "| IBAN | Le système refuse un IBAN" in text
-    assert meta == {"reader": "docling", "ocr": True, "pages": 2, "tables": 1, "fallback": ""}
+    assert meta == {"reader": "docling", "ocr": True, "pages": 2, "tables": 1, "fallback": "", "pieces": []}
     options = created[0]["pdf"]
     assert options.do_ocr is True and options.do_table_structure is True and options.artifacts_path == "/opt/modeles"
     assert options.ocr_options.lang == ["latin"]
@@ -383,7 +387,7 @@ def test_markdown_never_goes_through_docling_and_simple_reading_takes_over(monke
     qa_docs._docling_converter.cache_clear()
     # Docling coupé par réglage ou absent du worker : lecture simple, et le suivi dit pourquoi.
     _, meta = qa_docs.read_document(_settings(qa_docling=False), "page.html", html)
-    assert meta == {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": ""}
+    assert meta == {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": []}
     for name in [name for name in sys.modules if name.startswith("docling")]:
         monkeypatch.setitem(sys.modules, name, None)
     _, meta = qa_docs.read_document(_settings(), "page.html", html)
@@ -416,3 +420,123 @@ def test_a_table_is_never_cut_inside_a_row_and_keeps_its_header():
         assert all(line.endswith("|") for line in lines), "aucune ligne coupée"
         found += lines[2:]
     assert found == rows
+
+
+# -- lectures répétées ----------------------------------------------------------------
+
+
+TEXT = (
+    "Le mot de passe compte au moins 12 caractères. Après 5 échecs en 15 minutes, le compte est bloqué. "
+    "La session expire après 120 minutes d'inactivité."
+)
+
+
+def _cited(statement, quote, section="s1"):
+    item = _req(statement, section)
+    item["source"] = {**item["source"], "quote": quote}
+    return item
+
+
+def _sections():
+    return {
+        "s1": qa_docs.DocSection(id="s1", index=0, title="Connexion", text=TEXT),
+        "s2": qa_docs.DocSection(id="s2", index=1, title="Virements", text="Un virement est plafonné à 3 000 euros par jour."),
+    }
+
+
+def test_a_later_reading_only_adds_what_cites_another_place_of_the_text():
+    first = [
+        _cited("Le mot de passe a 12 caractères au moins.", "Le mot de passe compte au moins 12 caractères"),
+        _cited("Un virement est plafonné à 3 000 euros par jour.", "Un virement est plafonné à 3 000 euros", "s2"),
+    ]
+    later = [
+        # Même phrase du document, autres mots : la première lecture l'emporte.
+        _cited("Douze caractères minimum pour le mot de passe.", "mot de passe compte au moins 12 caractères."),
+        # Extrait introuvable dans le texte : rien ne prouve que le document le dit.
+        _cited("Le compte est supprimé après un an.", "le compte est supprimé après un an"),
+        _cited("Exigence sans extrait.", ""),
+        # Énoncé déjà gardé, appuyé sur une autre phrase.
+        _cited("Un virement est plafonné à 3 000 euros par jour.", "La session expire après 120 minutes"),
+        # Deux règles que la première lecture avait manquées, dans le désordre.
+        _cited("La session expire après 120 minutes d'inactivité.", "La session expire après 120 minutes d'inactivité"),
+        _cited("Le compte est bloqué après 5 échecs en 15 minutes.", "Après 5 échecs en 15 minutes, le compte est bloqué"),
+    ]
+    merged, added = qa_extract.merge_passes(first, later, _sections())
+    assert added == 2
+    assert [item["statement"] for item in merged] == [
+        "Le mot de passe a 12 caractères au moins.",
+        "Le compte est bloqué après 5 échecs en 15 minutes.",
+        "La session expire après 120 minutes d'inactivité.",
+        "Un virement est plafonné à 3 000 euros par jour.",
+    ], "les exigences retrouvées prennent leur place dans l'ordre du document"
+    assert merged[0] is first[0] and first == first[:2], "la première lecture n'est pas modifiée"
+    assert qa_extract.merge_passes(first, first, _sections()) == (first, 0)
+    assert qa_extract.quote_span(later[1], _sections()) is None and qa_extract.quote_span(first[1], _sections())[0] == "s2"
+
+
+def test_a_failed_later_reading_keeps_what_the_first_one_found():
+    notes = []
+
+    def read(note):
+        notes.append(note)
+        if len(notes) == 2:
+            raise qa_extract.ModelOutputError("réponse illisible")
+        quote = "Le mot de passe compte au moins 12" if len(notes) == 1 else "La session expire après 120 minutes"
+        return [_cited(f"Règle de la lecture {len(notes)}.", quote)], {"inputTokens": 10}
+
+    items, usage, added = qa_extract.read_passes(read, 3, _sections())
+    assert notes[0] == "" and notes[1] == qa_extract.PASS_NOTE.format(n=2) and notes[2] == qa_extract.PASS_NOTE.format(n=3)
+    assert [item["statement"] for item in items] == ["Règle de la lecture 1.", "Règle de la lecture 3."] and added == 1
+    assert usage == {"inputTokens": 20}
+    # La première lecture, elle, fait échouer la partie : l'appelant décide (redécoupage, autre mode).
+    with pytest.raises(qa_extract.TruncatedAnswer):
+        qa_extract.read_passes(lambda note: (_ for _ in ()).throw(qa_extract.TruncatedAnswer("coupée")), 2, _sections())
+
+
+def test_every_part_is_read_twice_by_default_and_recovered_requirements_are_counted(campaign, monkeypatch):  # noqa: F811
+    settings, storage, documents, _ = campaign
+    settings = type(settings)(**{**settings.__dict__, "qa_extract_passes": 2})
+    real = qa_extract._complete
+    notes = []
+
+    def spy(*args, **kwargs):
+        if args[5] == "extraction des exigences":
+            notes.append("Lecture indépendante n° 2" in args[3])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(qa_extract, "_complete", spy)
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    data = storage.get_json("qa/c1/requirements.json")
+    extraction = data["extraction"]
+    assert notes == [False, True], "un document court : deux lectures, deux appels"
+    # Le faux modèle retrouve à la relecture une règle de plus dans chaque section assez longue.
+    assert extraction["mode"] == "single_pass" and extraction["passes"] == 2 and extraction["recovered"] == 2
+    recovered = [r for r in data["requirements"] if "règle simulée 3" in r["statement"]]
+    assert len(recovered) == 2 and all(r["source"]["quote_found"] for r in recovered)
+    assert summary["requirements"] == 8 and [r["id"] for r in data["requirements"]] == [f"EX-{n:03d}" for n in range(1, 9)]
+    sections = [r["source"]["section_id"] for r in data["requirements"]]
+    assert sections == sorted(sections, key=["connexion", "virements", "historique"].index), "ordre du document gardé"
+    # Rejouée, la tâche ne relit rien et retrouve son décompte.
+    qa.extract_requirements(settings, storage, "c1", documents[:1], "français", attempt=1)
+    assert len(notes) == 2 and storage.get_json("qa/c1/requirements.json")["extraction"]["recovered"] == 2
+
+
+def test_parts_of_a_long_specification_are_read_twice_and_a_single_reading_changes_the_cache_key(campaign, monkeypatch):  # noqa: F811
+    settings, storage, documents, _ = campaign
+    twice = type(settings)(**{**settings.__dict__, "qa_single_pass_max_chars": 200, "qa_extract_passes": 2})
+    storage.put_text("qa/c1/documents/spec/original.md", LONG_SPEC)
+    monkeypatch.setattr(qa.group_sections, "__defaults__", (300,))
+    real = qa_extract._complete
+    calls = []
+    monkeypatch.setattr(qa_extract, "_complete", lambda *a, **k: (calls.append(a[5]), real(*a, **k))[1])
+    qa.extract_requirements(twice, storage, "c1", documents[:1], "français")
+    extraction = storage.get_json("qa/c1/requirements.json")["extraction"]
+    assert extraction["mode"] == "in_context" and extraction["rechecked"] == 0
+    assert calls.count("extraction des exigences") == 2 * extraction["groups"]
+    assert extraction["recovered"] >= 1 and extraction["candidates"] > 8
+    # Une seule lecture demandée ensuite : les parties sont relues, pas reprises du résultat à deux lectures.
+    calls.clear()
+    once = type(settings)(**{**twice.__dict__, "qa_extract_passes": 1})
+    qa.extract_requirements(once, storage, "c1", documents[:1], "français")
+    assert calls.count("extraction des exigences") == extraction["groups"]
+    assert storage.get_json("qa/c1/requirements.json")["extraction"]["recovered"] == 0

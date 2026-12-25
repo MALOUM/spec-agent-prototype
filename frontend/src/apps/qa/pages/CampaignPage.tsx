@@ -26,6 +26,7 @@ function DocumentsTab({ campaign }: { campaign: CampaignDetail }) {
   const readers = campaign.summary?.readers ?? {};
   const scanned = campaign.summary?.ocr_documents ?? [];
   const passages = campaign.summary?.passages ?? 0;
+  const situated = campaign.summary?.situated ?? 0;
   return (
     <div className="space-y-6">
       <Card className="overflow-hidden">
@@ -33,7 +34,9 @@ function DocumentsTab({ campaign }: { campaign: CampaignDetail }) {
           title="Documents"
           description={
             passages
-              ? `La spécification et les documents de contexte de cette campagne · ${formatNumber(passages)} passages enregistrés pour la recherche.`
+              ? `La spécification et les documents de contexte de cette campagne · ${formatNumber(passages)} passages enregistrés pour la recherche${
+                  situated ? `, dont ${formatNumber(situated)} situés dans leur document` : ""
+                }.`
               : "La spécification et les documents de contexte de cette campagne."
           }
         />

@@ -35,15 +35,26 @@ export const DOCUMENT_TYPES = [".md", ".markdown", ".txt", ".docx", ".pdf", ".pp
 export const DOCUMENT_TYPES_LABEL = "Markdown, texte, Word (.docx), PDF, PowerPoint (.pptx) ou HTML";
 
 /** Comment la spécification a été lue, d'après le résumé de la campagne. */
-export function extractionLabel(summary: { extraction_mode?: string; extraction_groups?: number; merged?: number }): string {
-  if (summary.extraction_mode === "single_pass") return "lue en un seul passage";
+export function extractionLabel(summary: {
+  extraction_mode?: string;
+  extraction_groups?: number;
+  recovered?: number;
+  merged?: number;
+}): string {
+  let how = "";
+  if (summary.extraction_mode === "single_pass") how = "lue en un seul passage";
   if (summary.extraction_mode === "in_context" || summary.extraction_mode === "map_reduce") {
     const parts = summary.extraction_groups ? `lue en ${summary.extraction_groups} parties` : "lue par parties";
     // "map_reduce" : document trop long pour être joint en entier à chaque partie.
-    const how = summary.extraction_mode === "map_reduce" ? `${parts} (plan seul)` : parts;
-    return summary.merged ? `${how}, ${summary.merged} doublon${summary.merged > 1 ? "s" : ""} réuni${summary.merged > 1 ? "s" : ""}` : how;
+    how = summary.extraction_mode === "map_reduce" ? `${parts} (plan seul)` : parts;
   }
-  return "";
+  if (!how) return "";
+  const plural = (count: number) => (count > 1 ? "s" : "");
+  const details = [
+    summary.recovered ? `${summary.recovered} exigence${plural(summary.recovered)} retrouvée${plural(summary.recovered)} à la relecture` : "",
+    summary.merged ? `${summary.merged} doublon${plural(summary.merged)} réuni${plural(summary.merged)}` : "",
+  ].filter(Boolean);
+  return [how, ...details].join(", ");
 }
 export const MAX_DOCUMENT_MB = 25;
 export const MAX_CONTEXT_DOCUMENTS = 12;

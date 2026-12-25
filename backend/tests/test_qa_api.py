@@ -159,11 +159,14 @@ async def test_requirements_carry_the_state_of_their_tests(client: Client, fakes
         "model": "m",
         "search_mode": "hybride",
         "passages": 2,
+        "situated": 0,
         "extraction_mode": "",
         "extraction_groups": 0,
+        "recovered": 0,
         "merged": 0,
         "extraction_fallback": "",
         "readers": {"spec.md": "simple"},
+        "chunkers": {},
         "ocr_documents": [],
     }
     listed = (await client.get(f"{API}/campaigns/{campaign['id']}/requirements")).json()
@@ -559,13 +562,28 @@ async def test_summary_tells_how_the_specification_was_read(client: Client, fake
         f"{prefix}/requirements.json",
         {
             "model": "m",
-            "extraction": {"mode": "map_reduce", "groups": 7, "candidates": 3, "merged": 1, "fallback": ""},
+            "extraction": {
+                "mode": "map_reduce",
+                "groups": 7,
+                "passes": 2,
+                "recovered": 4,
+                "candidates": 3,
+                "merged": 1,
+                "fallback": "",
+            },
             "requirements": [merged, requirement(2)],
         },
     )
     fakes.store.put_json_now(
         f"{prefix}/ingest.json",
-        {"mode": "lexicale", "chunks": 41, "readers": {"spec.md": "docling"}, "ocr_documents": ["spec.md"]},
+        {
+            "mode": "lexicale",
+            "chunks": 41,
+            "situated": 39,
+            "readers": {"spec.md": "docling"},
+            "chunkers": {"spec.md": "docling"},
+            "ocr_documents": ["spec.md"],
+        },
     )
     fakes.engine.finish(fakes.engine.started[-1]["id"])
     summary = (await client.get(f"{API}/campaigns/{campaign['id']}")).json()["summary"]
@@ -573,6 +591,11 @@ async def test_summary_tells_how_the_specification_was_read(client: Client, fake
         summary["extraction_mode"] == "map_reduce"
         and summary["extraction_groups"] == 7
         and summary["merged"] == 1
+    )
+    assert (
+        summary["recovered"] == 4
+        and summary["situated"] == 39
+        and summary["chunkers"] == {"spec.md": "docling"}
     )
     assert summary["passages"] == 41 and summary["search_mode"] == "lexicale"
     assert summary["readers"] == {"spec.md": "docling"} and summary["ocr_documents"] == ["spec.md"]

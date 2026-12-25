@@ -1,7 +1,8 @@
 """Agent QA : passages des documents dans PostgreSQL (extension pgvector).
 
 Une ligne par passage dans la table `qa_chunks` : son texte, son chemin de titres, son vecteur
-(quand un modèle d'embeddings est configuré) et ses mots normalisés pour la recherche lexicale.
+(quand un modèle d'embeddings est configuré), ses mots normalisés pour la recherche lexicale et
+la phrase qui le situe dans son document (comptée dans les mots et dans le vecteur).
 La table est créée par les migrations de l'API (`0004_qa_chunks`) ; le worker est le seul à y
 écrire. Toute requête est limitée à une campagne.
 
@@ -36,6 +37,7 @@ COLUMNS = (
     "path",
     "position",
     "text",
+    "context",
     "digest",
     "search_text",
     "embedding",
@@ -126,7 +128,7 @@ class PgChunkStore:
     def load(self, campaign_id: str) -> list[StoredChunk]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT doc_id, filename, role, section_id, section_title, path, text, position, digest, "
+                "SELECT doc_id, filename, role, section_id, section_title, path, text, context, position, digest, "
                 "embedding_model, embedding IS NOT NULL FROM qa_chunks WHERE campaign_id = %s ORDER BY id",
                 (campaign_id,),
             ).fetchall()
@@ -141,13 +143,14 @@ class PgChunkStore:
                     section_title=section_title,
                     path=path,
                     text=text,
+                    context=context,
                 ),
                 position=position,
                 digest=digest.strip(),
                 embedding_model=model,
                 embedded=embedded,
             )
-            for doc_id, filename, role, section_id, section_title, path, text, position, digest, model, embedded in rows
+            for doc_id, filename, role, section_id, section_title, path, text, context, position, digest, model, embedded in rows
         ]
 
     def vectors(self, campaign_id: str, model: str) -> dict[str, list[float]]:
@@ -180,6 +183,7 @@ class PgChunkStore:
                 chunk.path,
                 position,
                 chunk.text,
+                chunk.context,
                 chunk.digest,
                 search_texts[position],
                 vector_literal(vectors[position]) if vectors is not None else None,
@@ -191,8 +195,8 @@ class PgChunkStore:
             cursor.execute("DELETE FROM qa_chunks WHERE campaign_id = %s AND doc_id = %s", (campaign_id, doc_id))
             cursor.executemany(
                 "INSERT INTO qa_chunks (campaign_id, doc_id, role, filename, section_id, section_title, path, "
-                "position, text, digest, search_text, embedding, embedding_model) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s)",
+                "position, text, context, digest, search_text, embedding, embedding_model) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s)",
                 rows,
             )
 

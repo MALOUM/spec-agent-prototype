@@ -27,13 +27,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "fakeredis>=2.26"]
+# `docling-core` et `semchunk` : le découpage en passages de Docling, testé sans Docling lui-même.
+dev = ["pytest>=8", "fakeredis>=2.26", "docling-core>=2.100,<3", "semchunk>=2.2,<4"]
 # Agent QA : lecture des PDF, Word, PowerPoint et HTML avec leur structure et leurs tableaux,
 # reconnaissance de caractères par RapidOCR. Lourd (torch) : installé dans l'image Docker, pas
 # pour les tests unitaires. Sans lui, la lecture simple prend le relais. `docling-slim` permet de
 # ne prendre que les formats et les modèles utiles (pas de modèles de vision ni d'audio).
 docling = [
     "docling-slim[convert-core,format-pdf,format-office,format-html,models-local,feat-ocr-rapidocr-onnx,cli]>=2.159,<3",
+    # Découpage en passages par le `HybridChunker` de Docling (les tokens sont estimés : aucun
+    # modèle de tokenisation à télécharger).
+    "semchunk>=2.2,<4",
 ]
 
 [project.scripts]

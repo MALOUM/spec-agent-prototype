@@ -85,7 +85,31 @@ def decide_qa(messages: list[dict], system_text: str, user_text: str) -> dict | 
                         "note": "",
                     }
                 )
+            # Lecture suivante de la même portion : une règle de plus, appuyée sur une autre phrase
+            # de la section quand celle-ci est assez longue (ce qu'une relecture retrouve).
+            if "Lecture indépendante n°" in user_text and len(words) >= 16:
+                items.append(
+                    {
+                        "titre": f"{title[:40]} (3)",
+                        "enonce": f"Le système applique la règle simulée 3 de la section « {title} ».",
+                        "type": "regle_metier",
+                        "priorite": "basse",
+                        "criteres": [],
+                        "section": section_id,
+                        "extrait": " ".join(words[8:16]),
+                        "testable": True,
+                        "note": "",
+                    }
+                )
         return {"text": json.dumps({"exigences": items})}
+    if head.startswith("Tu prépares les passages d'un document"):
+        # Phrase de contexte de chaque passage : son chemin de titres dans le document.
+        passages = re.findall(r'<passage n="(\d+)" titres="([^"]*)">', user_text)
+        return {
+            "text": json.dumps(
+                {"contextes": [{"n": int(n), "contexte": f"Passage situé dans « {titles} » du document."} for n, titles in passages]}
+            )
+        }
     if head.startswith("Tu es analyste de test. Une longue spécification"):
         # Consolidation : dans un groupe, deux énoncés égaux à la mention « (rappel) » près sont la même règle.
         fusions = []

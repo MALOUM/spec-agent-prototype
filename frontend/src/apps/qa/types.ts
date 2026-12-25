@@ -28,14 +28,20 @@ export interface CampaignSummary {
   search_mode?: string;
   /** Passages des documents enregistrés en base (pgvector). */
   passages?: number;
+  /** Passages qui portent une phrase les situant dans leur document. */
+  situated?: number;
   /** "single_pass" : lue en un appel ; "in_context" : par parties, document entier joint ; "map_reduce" : par parties, plan seul. */
   extraction_mode?: string;
   extraction_groups?: number;
+  /** Exigences manquées par la première lecture et retrouvées par une lecture suivante. */
+  recovered?: number;
   /** Exigences relevées deux fois et réunies par la consolidation. */
   merged?: number;
   extraction_fallback?: string;
   /** Lecteur de chaque document : "docling" ou "simple". */
   readers?: Record<string, string>;
+  /** Découpage en passages de chaque document : "docling" ou "simple". */
+  chunkers?: Record<string, string>;
   /** Documents dont des pages ont été lues par reconnaissance de caractères. */
   ocr_documents?: string[];
 }

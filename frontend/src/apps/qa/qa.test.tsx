@@ -111,6 +111,11 @@ describe("lecture de la spécification", () => {
     expect(extractionLabel({ extraction_mode: "in_context", extraction_groups: 4, merged: 1 })).toBe("lue en 4 parties, 1 doublon réuni");
     expect(extractionLabel({ extraction_mode: "in_context" })).toBe("lue par parties");
     expect(extractionLabel({ extraction_mode: "map_reduce", extraction_groups: 60 })).toBe("lue en 60 parties (plan seul)");
+    expect(extractionLabel({ extraction_mode: "single_pass", recovered: 1 })).toBe("lue en un seul passage, 1 exigence retrouvée à la relecture");
+    expect(extractionLabel({ extraction_mode: "in_context", extraction_groups: 8, recovered: 5, merged: 2 })).toBe(
+      "lue en 8 parties, 5 exigences retrouvées à la relecture, 2 doublons réunis",
+    );
+    expect(extractionLabel({ recovered: 3 })).toBe("");
     expect(extractionLabel({})).toBe("");
   });
 

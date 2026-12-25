@@ -33,6 +33,7 @@ CREATE TABLE qa_chunks (
     path TEXT NOT NULL,
     position INTEGER NOT NULL,
     text TEXT NOT NULL,
+    context TEXT NOT NULL DEFAULT '',
     digest CHAR(40) NOT NULL,
     search_text TEXT NOT NULL,
     embedding vector,

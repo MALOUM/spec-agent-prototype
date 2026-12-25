@@ -4,7 +4,8 @@ Un document devient du texte Markdown, découpé deux fois :
 
 - en **sections** (les grands titres), unité de travail de l'extraction des exigences ;
 - en **passages** d'une page d'écran environ, unité de la recherche (`qa_rag`). Chaque passage
-  garde le chemin de ses titres : c'est ce qui lui donne son contexte une fois sorti du document.
+  garde le chemin de ses titres, et reçoit à l'ingestion une phrase qui le situe dans le
+  document (`qa_rag.contextualize`) : c'est ce qui lui donne son contexte une fois sorti du document.
 
 Formats lus : Markdown et texte brut, Word (.docx), PDF, PowerPoint (.pptx), HTML.
 
@@ -14,6 +15,11 @@ sont conservés, et les pages sans couche de texte (documents numérisés) sont 
 reconnaissance de caractères (RapidOCR). Sans Docling, ou s'il échoue sur un document, la
 lecture simple prend le relais (texte seul pour les PDF) et le suivi le dit. Markdown et texte
 brut sont déjà du texte : ils sont lus tels quels.
+
+Un document lu par Docling est aussi découpé en passages par Docling (`HybridChunker`) : le
+découpage suit la structure reconnue du document (paragraphes, listes, tableaux) plutôt que le
+texte Markdown, les petits éléments d'une même section sont réunis, et un tableau coupé garde
+son en-tête dans chaque passage. Les autres documents sont découpés ici, sur le Markdown.
 """
 
 from __future__ import annotations
@@ -45,6 +51,9 @@ _LATIN_LANGUAGES = frozenset("fr en es de it pt nl ca da sv no fi pl cs ro hu tr
 FALLBACK_SECTION_CHARS = 6000
 CHUNK_CHARS = 1200
 CHUNK_MIN_CHARS = 200
+# Découpage par Docling : taille d'un passage en tokens estimés (quatre caractères par token),
+# soit la même taille que `CHUNK_CHARS`.
+CHUNK_TOKENS = CHUNK_CHARS // 4
 
 
 class DocumentError(ValueError):
@@ -72,11 +81,26 @@ class Chunk:
     section_title: str
     path: str
     text: str
+    # Phrase qui situe le passage dans son document, écrite par le modèle à l'ingestion (vide sinon).
+    context: str = ""
+
+    @property
+    def located(self) -> str:
+        """Le passage précédé de son document et de ses titres."""
+        return f"{self.filename} > {self.path}\n{self.text}" if self.path else f"{self.filename}\n{self.text}"
 
     @property
     def searchable(self) -> str:
-        """Texte indexé : le passage précédé de son document et de ses titres."""
-        return f"{self.filename} > {self.path}\n{self.text}" if self.path else f"{self.filename}\n{self.text}"
+        """Texte indexé (mots et vecteur) : titres, phrase de contexte, puis le passage."""
+        if not self.context:
+            return self.located
+        head, _, body = self.located.partition("\n")
+        return f"{head}\n{self.context}\n{body}"
+
+    @property
+    def key(self) -> str:
+        """Empreinte du passage sans sa phrase de contexte : clé sous laquelle celle-ci est gardée."""
+        return hashlib.sha1(self.located.encode("utf-8")).hexdigest()  # noqa: S324 - clé de cache
 
     @property
     def digest(self) -> str:
@@ -260,6 +284,48 @@ def _docling_converter(ocr: bool, languages: tuple[str, ...]) -> Any:
     return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
 
 
+@lru_cache(maxsize=1)
+def _docling_chunker() -> Any:
+    """Découpeur de Docling, réglé pour des passages de la taille de `CHUNK_CHARS`.
+
+    Les tokens sont estimés à quatre caractères : le modèle d'embeddings est derrière la
+    passerelle, son vrai découpage en tokens n'est pas connu ici, et aucun modèle n'est à
+    télécharger. Les tableaux sont rendus en Markdown, l'en-tête répété dans chaque passage."""
+    try:
+        from docling_core.transforms.chunker.hierarchical_chunker import ChunkingDocSerializer, ChunkingSerializerProvider
+        from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
+        from docling_core.transforms.chunker.tokenizer.base import BaseTokenizer
+        from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
+    except ImportError as exc:
+        raise DoclingUnavailable(str(exc)) from exc
+
+    class EstimatedTokenizer(BaseTokenizer):
+        def count_tokens(self, text: str) -> int:
+            return (len(text) + 3) // 4
+
+        def get_max_tokens(self) -> int:
+            return CHUNK_TOKENS
+
+        def get_tokenizer(self) -> Any:
+            return self.count_tokens
+
+    class MarkdownTables(ChunkingSerializerProvider):
+        def get_serializer(self, doc: Any) -> Any:
+            return ChunkingDocSerializer(doc=doc, table_serializer=MarkdownTableSerializer())
+
+    return HybridChunker(tokenizer=EstimatedTokenizer(), serializer_provider=MarkdownTables())
+
+
+def docling_pieces(document: Any) -> list[dict]:
+    """Passages d'un document Docling : `[{"headings": [titres, du plus haut au plus proche], "text"}]`."""
+    pieces = []
+    for chunk in _docling_chunker().chunk(dl_doc=document):
+        text = (chunk.text or "").strip()
+        if text:
+            pieces.append({"headings": [str(title) for title in chunk.meta.headings or []], "text": text})
+    return pieces
+
+
 def _docling_to_markdown(settings: Settings, filename: str, data: bytes) -> tuple[str, dict]:
     converter = _docling_converter(settings.qa_ocr, settings.qa_ocr_languages)
     from docling.datamodel.base_models import DocumentStream
@@ -267,7 +333,16 @@ def _docling_to_markdown(settings: Settings, filename: str, data: bytes) -> tupl
     result = converter.convert(DocumentStream(name=filename, stream=io.BytesIO(data)))
     document = result.document
     markdown = document.export_to_markdown(image_placeholder="")
-    return markdown, {"pages": len(getattr(document, "pages", None) or {}), "tables": len(getattr(document, "tables", None) or [])}
+    info = {
+        "pages": len(getattr(document, "pages", None) or {}),
+        "tables": len(getattr(document, "tables", None) or []),
+        "pieces": [],
+    }
+    try:
+        info["pieces"] = docling_pieces(document)
+    except Exception as exc:  # noqa: BLE001 - sans le découpeur de Docling, le Markdown est découpé ici
+        log.warning("Découpage par Docling impossible pour %s (%s: %s).", filename, type(exc).__name__, " ".join(str(exc).split())[:300])
+    return markdown, info
 
 
 def _pdf_pages(data: bytes) -> tuple[int, int]:
@@ -284,11 +359,12 @@ def _pdf_pages(data: bytes) -> tuple[int, int]:
 def read_document(settings: Settings, filename: str, data: bytes) -> tuple[str, dict]:
     """Texte Markdown d'un document et la façon dont il a été lu.
 
-    Rend `(texte, {"reader": "docling" | "simple", "ocr": bool, "pages", "tables", "fallback"})`.
-    `fallback` dit pourquoi la lecture simple a remplacé Docling. Lève `DocumentError` si le
-    document est illisible, vide ou trop long."""
+    Rend `(texte, {"reader": "docling" | "simple", "ocr": bool, "pages", "tables", "fallback", "pieces"})`.
+    `fallback` dit pourquoi la lecture simple a remplacé Docling ; `pieces` porte les passages
+    découpés par Docling (vide sinon : `chunk_document` découpe alors le Markdown). Lève
+    `DocumentError` si le document est illisible, vide ou trop long."""
     name = filename.lower()
-    meta: dict = {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": ""}
+    meta: dict = {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": []}
     scanned = 0
     if name.endswith(".pdf"):
         meta["pages"], scanned = _pdf_pages(data)
@@ -301,7 +377,9 @@ def read_document(settings: Settings, filename: str, data: bytes) -> tuple[str, 
     if settings.qa_docling and name.endswith(DOCLING_EXTENSIONS):
         try:
             text, info = _docling_to_markdown(settings, filename, data)
-            meta.update(reader="docling", pages=info["pages"] or meta["pages"], tables=info["tables"])
+            meta.update(
+                reader="docling", pages=info["pages"] or meta["pages"], tables=info["tables"], pieces=info.get("pieces") or []
+            )
             meta["ocr"] = bool(settings.qa_ocr and scanned)
         except DoclingUnavailable:
             meta["fallback"] = "Docling n'est pas installé sur ce worker"
@@ -434,6 +512,13 @@ def split_sections(markdown: str) -> list[DocSection]:
     return sections
 
 
+def document_context(filename: str, sections: list[DocSection]) -> str:
+    """Le document entier, tel qu'il est joint aux appels qui en lisent une partie : identique
+    d'un appel à l'autre, pour être relu depuis le cache de prompt."""
+    body = "\n\n".join(f"## {section.title}\n\n{section.text}" for section in sections)
+    return f"DOCUMENT ENTIER : {filename}\n\n<document>\n{body}\n</document>"
+
+
 # -- passages -------------------------------------------------------------------
 
 
@@ -496,4 +581,50 @@ def chunk_document(doc_id: str, filename: str, role: str, sections: list[DocSect
     chunks: list[Chunk] = []
     for section in sections:
         chunks += chunk_section(doc_id, filename, role, section, start=len(chunks))
+    return chunks
+
+
+def _same_title(a: str, b: str) -> bool:
+    return re.sub(r"[\W_]+", " ", a.lower()).strip() == re.sub(r"[\W_]+", " ", b.lower()).strip()
+
+
+def chunks_from_pieces(doc_id: str, filename: str, role: str, sections: list[DocSection], pieces: list[dict]) -> list[Chunk]:
+    """Passages découpés par Docling, rattachés aux sections du document.
+
+    Un passage appartient à la section dont le titre figure parmi ses titres. Les passages se
+    suivent dans l'ordre du document : la recherche de la section ne revient jamais en arrière, ce
+    qui départage deux sections de même titre. Avant le premier titre reconnu, le passage va à la
+    première section (le préambule)."""
+    chunks: list[Chunk] = []
+    current = 0
+    for piece in pieces:
+        headings = [str(title).strip() for title in piece.get("headings") or [] if str(title).strip()]
+        found = next(
+            (
+                (index, depth)
+                for index in range(current, len(sections))
+                for depth, title in enumerate(headings)
+                if _same_title(title, sections[index].title)
+            ),
+            None,
+        )
+        if found:
+            current = found[0]
+            headings = headings[found[1] + 1 :]
+        section = sections[current]
+        for text in _split_by_size(str(piece.get("text") or "").strip(), int(CHUNK_CHARS * 1.5)):
+            if not text.strip():
+                continue
+            chunks.append(
+                Chunk(
+                    id=f"{doc_id}:{len(chunks)}",
+                    doc_id=doc_id,
+                    filename=filename,
+                    role=role,
+                    section_id=section.id,
+                    section_title=section.title,
+                    path=" > ".join([section.title, *(title for title in headings if not _same_title(title, section.title))]),
+                    text=text,
+                )
+            )
     return chunks

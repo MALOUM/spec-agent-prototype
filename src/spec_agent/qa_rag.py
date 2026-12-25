@@ -14,6 +14,11 @@ interrogés en quatre temps :
 4. **reclassement** des meilleurs candidats par un modèle, qui juge leur utilité réelle pour
    l'exigence, puis **élargissement** aux passages voisins de la même section.
 
+Avant d'être indexé, chaque passage reçoit une **phrase de contexte** écrite par le modèle, qui a
+le document entier sous les yeux (`contextualize`) : « ce délai » ou « le cas précédent »
+deviennent trouvables. La phrase compte dans les mots et dans le vecteur du passage, pas dans le
+texte montré ensuite au modèle.
+
 Les passages sont rangés dans la table `qa_chunks`, cloisonnés par campagne. Sans modèle
 d'embeddings configuré, ou s'il ne répond pas, la recherche reste lexicale et le dit.
 """
@@ -24,15 +29,16 @@ import json
 import logging
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Sequence
 
 import numpy as np
 
-from . import prompts, tracing
+from . import prompts, runctx, tracing
 from .config import Settings
 from .index import _complete, add_usage, parse_json
-from .qa_docs import Chunk
+from .qa_docs import Chunk, DocSection, document_context
 from .qa_store import ChunkStore, StoreError
 from .tracing import observe
 
@@ -44,6 +50,10 @@ PER_QUERY = 12
 CANDIDATES = 16
 MAX_QUERIES = 4
 PASSAGE_PREVIEW_CHARS = 700
+# Phrases de contexte : passages confiés à un appel, appels menés de front, longueur gardée.
+CONTEXT_BATCH = 8
+CONTEXT_WORKERS = 4
+CONTEXT_CHARS = 300
 
 _TOKEN = re.compile(r"[a-z0-9_]+")
 _STOPWORDS = frozenset(
@@ -129,6 +139,8 @@ class RagIndex:
     embedding_model: str = ""
     # Pourquoi la recherche est restée lexicale, quand un modèle d'embeddings était attendu.
     embedding_error: str = ""
+    # Jetons dépensés pour préparer l'index (phrases de contexte), à ajouter au compte de la tâche.
+    usage: dict = field(default_factory=dict)
     _where: dict[str, int] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -183,6 +195,53 @@ class RagIndex:
                 if candidate.doc_id == chunk.doc_id and candidate.section_id == chunk.section_id:
                     found.append(other)
         return found
+
+
+def contextualize(
+    settings: Settings, filename: str, sections: list[DocSection], chunks: list[Chunk], language: str
+) -> tuple[dict[str, str], dict]:
+    """Phrase qui situe chaque passage dans son document. Rend ({clé du passage: phrase}, usage).
+
+    Le document entier précède chaque appel (préfixe commun, mis en cache de prompt) : le premier
+    lot part seul pour écrire le cache, les suivants le relisent de front. Un lot dont la réponse
+    est inexploitable laisse ses passages sans phrase : ils restent indexés par leurs titres."""
+    context = document_context(filename, sections)
+    system = prompts.render(prompts.QA_CHUNK_CONTEXT, language=language)
+    batches = [chunks[start : start + CONTEXT_BATCH] for start in range(0, len(chunks), CONTEXT_BATCH)]
+
+    def work(batch: list[Chunk]) -> tuple[dict[str, str], dict]:
+        user = "Passages à situer :\n\n" + "\n\n".join(
+            f'<passage n="{n}" titres="{chunk.path}">\n{chunk.text}\n</passage>' for n, chunk in enumerate(batch)
+        )
+        try:
+            text, counts = _complete(
+                settings, settings.llm_model_review, system, user, 1500, "contexte des passages", reasoning="none", context=context
+            )
+            items = parse_json(text).get("contextes") or []
+        except Exception as exc:  # noqa: BLE001 - un passage sans phrase de contexte reste trouvable par ses titres
+            log.warning("Phrases de contexte impossibles pour %s (%s).", filename, type(exc).__name__)
+            return {}, {}
+        found: dict[str, str] = {}
+        for item in items if isinstance(items, list) else []:
+            try:
+                chunk = batch[int(item["n"])]
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            sentence = " ".join(str(item.get("contexte") or "").split())[:CONTEXT_CHARS]
+            if sentence:
+                found[chunk.key] = sentence
+        return found, counts
+
+    contexts: dict[str, str] = {}
+    usage: dict = {}
+    carried = runctx.carry(work)
+    results = [carried(batches[0])] if batches else []
+    with ThreadPoolExecutor(max_workers=CONTEXT_WORKERS) as pool:
+        results += list(pool.map(carried, batches[1:]))
+    for found, counts in results:
+        contexts.update(found)
+        add_usage(usage, counts)
+    return contexts, usage
 
 
 def search_text(chunk: Chunk) -> str:

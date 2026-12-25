@@ -64,7 +64,15 @@ class Settings:
     qa_single_pass_max_chars: int = 40_000
     # Au-delà du seuil et jusqu'à cette taille, chaque partie est lue avec le document entier sous
     # les yeux du modèle (mis en cache de prompt). Plus long : lecture par parties, avec le plan seul.
-    qa_context_max_chars: int = 400_000
+    # Bien en deçà de la fenêtre du modèle : la qualité de lecture baisse avant que le contexte soit plein.
+    qa_context_max_chars: int = 250_000
+    # Nombre de lectures indépendantes de chaque partie. Une seconde lecture retrouve des exigences
+    # que la première a manquées : seules celles dont l'extrait cité porte sur un autre endroit
+    # du texte sont ajoutées. 1 : une seule lecture.
+    qa_extract_passes: int = 2
+    # À l'ingestion, le modèle écrit pour chaque passage une phrase qui le situe dans son
+    # document ; elle est indexée avec lui (mots et vecteur).
+    qa_chunk_context: bool = True
     # Lecture des PDF, Word, PowerPoint et HTML par Docling (sinon lecture simple).
     qa_docling: bool = True
     # Reconnaissance de caractères sur les pages sans couche de texte.
@@ -120,7 +128,9 @@ def load_settings() -> Settings:
         embedding_model=_env("EMBEDDING_MODEL"),
         qa_database_url=_env("QA_DATABASE_URL"),
         qa_single_pass_max_chars=int(_env("QA_SINGLE_PASS_MAX_CHARS", "40000")),
-        qa_context_max_chars=int(_env("QA_CONTEXT_MAX_CHARS", "400000")),
+        qa_context_max_chars=int(_env("QA_CONTEXT_MAX_CHARS", "250000")),
+        qa_extract_passes=max(1, min(int(_env("QA_EXTRACT_PASSES", "2")), 4)),
+        qa_chunk_context=_env("QA_CHUNK_CONTEXT", "true").lower() not in ("0", "false", "no"),
         qa_docling=_env("QA_DOCLING", "true").lower() not in ("0", "false", "no"),
         qa_ocr=_env("QA_OCR", "true").lower() not in ("0", "false", "no"),
         qa_ocr_languages=tuple(code.strip().lower() for code in _env("QA_OCR_LANGUAGES", "fr,en").split(",") if code.strip()),

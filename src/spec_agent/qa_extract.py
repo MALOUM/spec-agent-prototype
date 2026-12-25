@@ -7,11 +7,18 @@
   les appels suivants le relisent à tarif réduit) puis la portion à analyser : le modèle garde les
   définitions, les renvois et les exceptions sous les yeux, et seule la réponse est découpée. Si
   le document dépasse `QA_CONTEXT_MAX_CHARS`, chaque partie ne reçoit que le plan du document.
-  Une partie qui ne donne aucune exigence est relue une fois (contrôle de complétude). Une règle
-  répétée dans deux chapitres sort deux fois : les exigences relevées sont ensuite **consolidées**. Le programme regroupe celles qui se
-  ressemblent, le modèle dit lesquelles énoncent la même règle, et le programme applique ses
-  fusions après contrôle : une fusion ne peut ni inventer ni perdre une exigence, et l'exigence
-  gardée conserve toutes les sources.
+  Une règle répétée dans deux chapitres sort deux fois : les exigences relevées sont ensuite
+  **consolidées**. Le programme regroupe celles qui se ressemblent, le modèle dit lesquelles
+  énoncent la même règle, et le programme applique ses fusions après contrôle : une fusion ne
+  peut ni inventer ni perdre une exigence, et l'exigence gardée conserve toutes les sources.
+
+Dans les deux cas, chaque lecture est faite `QA_EXTRACT_PASSES` fois (deux par défaut), de façon
+indépendante : un modèle ne relève pas tout à coup sûr, et ce qu'il manque change d'une lecture
+à l'autre. La première lecture fait foi. D'une lecture suivante, le programme n'ajoute que les
+exigences dont l'extrait cité se retrouve dans le texte, à un endroit qu'aucune exigence déjà
+gardée ne cite (`merge_passes`) : une relecture ne peut donc ni dédoubler une exigence ni en
+ajouter une sans appui dans le document. Avec une seule lecture, une partie qui ne donne aucune
+exigence est relue une fois (contrôle de complétude).
 
 Replis : une réponse coupée en un seul passage fait basculer sur la lecture par groupes ; une
 consolidation en échec laisse le dédoublonnage simple (énoncés identiques).
@@ -21,8 +28,9 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Callable
 
-from . import live, prompts, qa_rag
+from . import live, prompts, qa_docs, qa_rag
 from .config import Settings
 from .index import _complete, add_usage, parse_json
 from .qa_docs import DocSection
@@ -48,6 +56,12 @@ RECHECK_NOTE = (
     "Contrôle : un premier passage n'a relevé aucune exigence dans cette portion. Relis-la attentivement. "
     "Si elle n'en énonce vraiment aucune (historique, présentation, sommaire), réponds par une liste vide."
 )
+
+# Lectures suivantes d'une même partie : même consigne, même texte, une ligne pour les distinguer
+# dans les traces.
+PASS_NOTE = "Lecture indépendante n° {n} de cette portion : relève toutes ses exigences, comme si elle n'avait jamais été lue."
+# Deux extraits cités portent sur le même endroit du texte s'ils se recouvrent sur cette part du plus court.
+SPAN_OVERLAP = 0.5
 
 # Consolidation : deux exigences sont candidates à la fusion si leurs énoncés partagent cette part
 # de leurs mots (indice de Jaccard), ou si leurs vecteurs sont à cette proximité (cosinus).
@@ -248,6 +262,75 @@ def number_requirements(found: list[dict], *, deduplicate: bool = True) -> list[
     return [{"id": f"EX-{n:03d}", **item, "refined": False} for n, item in enumerate(items[:MAX_REQUIREMENTS], 1)]
 
 
+# -- lectures répétées -----------------------------------------------------------------
+
+
+def quote_span(item: dict, sections: dict[str, DocSection]) -> tuple[str, int, int] | None:
+    """Endroit du document que cite une exigence : (section, début, fin) dans le texte de la section
+    réduit à ses mots. `None` si l'extrait est absent ou ne se retrouve pas dans la section."""
+    source = item["source"]
+    section = sections.get(source["section_id"])
+    quote = _squash(source.get("quote") or "")
+    if section is None or not quote:
+        return None
+    start = _squash(section.text).find(quote)
+    return (section.id, start, start + len(quote)) if start >= 0 else None
+
+
+def _overlap(a: tuple[str, int, int], b: tuple[str, int, int]) -> bool:
+    if a[0] != b[0]:
+        return False
+    shared = min(a[2], b[2]) - max(a[1], b[1])
+    return shared > 0 and shared >= SPAN_OVERLAP * min(a[2] - a[1], b[2] - b[1])
+
+
+def merge_passes(kept: list[dict], later: list[dict], sections: dict[str, DocSection]) -> tuple[list[dict], int]:
+    """Ajoute aux exigences gardées celles d'une lecture suivante. Rend (exigences, nombre ajouté).
+
+    La première lecture l'emporte. Une exigence d'une lecture suivante n'est ajoutée que si son
+    extrait se retrouve dans le texte, ne recouvre l'extrait d'aucune exigence gardée et si son
+    énoncé est nouveau. Elle prend sa place dans l'ordre du document."""
+    order = {section_id: section.index for section_id, section in sections.items()}
+    result = list(kept)
+    spans = [quote_span(item, sections) for item in result]
+    statements = {_squash(item["statement"]) for item in result}
+    added = 0
+    for item in later:
+        span = quote_span(item, sections)
+        if span is None or _squash(item["statement"]) in statements or any(other and _overlap(span, other) for other in spans):
+            continue
+        place = (order.get(span[0], 0), span[1])
+        at = next(
+            (n for n, other in enumerate(spans) if other and (order.get(other[0], 0), other[1]) > place),
+            len(result),
+        )
+        result.insert(at, item)
+        spans.insert(at, span)
+        statements.add(_squash(item["statement"]))
+        added += 1
+    return result, added
+
+
+def read_passes(
+    read: Callable[[str], tuple[list[dict], dict]], passes: int, sections: dict[str, DocSection], label: str = ""
+) -> tuple[list[dict], dict, int]:
+    """Lit `passes` fois la même partie par `read(note)` et réunit les lectures. Rend (exigences,
+    usage, exigences ajoutées par les lectures suivantes). L'échec d'une lecture suivante laisse
+    le résultat acquis : seule la première lecture peut faire échouer la partie."""
+    items, usage = read("")
+    added = 0
+    for n in range(2, passes + 1):
+        try:
+            more, counts = read(PASS_NOTE.format(n=n))
+        except (ModelOutputError, TruncatedAnswer) as exc:
+            live.status(f"{label or 'Lecture'} : lecture n° {n} inexploitable ({type(exc).__name__}), résultat acquis gardé", level="warn")
+            continue
+        add_usage(usage, counts)
+        items, extra = merge_passes(items, more, sections)
+        added += extra
+    return items, usage, added
+
+
 # -- choix du mode ---------------------------------------------------------------------
 
 
@@ -261,20 +344,23 @@ def choose_mode(chars: int, threshold: int, context_limit: int = 0) -> str:
 
 
 def document_context(document: dict, sections: list[DocSection]) -> str:
-    """Le document entier, tel qu'il est joint à chaque appel : identique d'un appel à l'autre,
-    pour être lu depuis le cache de prompt."""
-    body = "\n\n".join(f"## {section.title}\n\n{section.text}" for section in sections)
-    return f"DOCUMENT ENTIER : {document['filename']}\n\n<document>\n{body}\n</document>"
+    """Le document entier, tel qu'il est joint à chaque appel (préfixe lu depuis le cache de prompt)."""
+    return qa_docs.document_context(document["filename"], sections)
 
 
 def extract_single_pass(
     settings: Settings, document: dict, sections: list[DocSection], language: str
-) -> tuple[list[dict], dict]:
-    """Toutes les exigences du document en un appel. Lève `TruncatedAnswer` si la réponse est coupée."""
+) -> tuple[list[dict], dict, int]:
+    """Toutes les exigences du document, chaque lecture en un appel. Rend (exigences, usage,
+    exigences ajoutées par les lectures suivantes). Lève `TruncatedAnswer` si la réponse de la
+    première lecture est coupée."""
     outline = [section.title for section in sections]
-    return _extract_group(
-        settings, document, outline, sections, language, {section.id: section for section in sections}, split=False
-    )
+    whole = {section.id: section for section in sections}
+
+    def read(note: str) -> tuple[list[dict], dict]:
+        return _extract_group(settings, document, outline, sections, language, whole, split=False, note=note)
+
+    return read_passes(read, settings.qa_extract_passes, whole, f"« {document['filename']} »")
 
 
 # -- consolidation (reduce) --------------------------------------------------------------

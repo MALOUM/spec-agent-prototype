@@ -260,6 +260,7 @@ class QaUseCases:
         found = data.get("extraction")
         extraction: dict[str, Any] = found if isinstance(found, dict) else {}
         readers = ingest.get("readers")
+        chunkers = ingest.get("chunkers")
         scanned = ingest.get("ocr_documents")
 
         def count(value: object) -> int:
@@ -273,11 +274,14 @@ class QaUseCases:
             "model": str(data.get("model") or ""),
             "search_mode": str(ingest.get("mode") or ""),
             "passages": count(ingest.get("chunks")),
+            "situated": count(ingest.get("situated")),
             "extraction_mode": str(extraction.get("mode") or ""),
             "extraction_groups": count(extraction.get("groups")),
+            "recovered": count(extraction.get("recovered")),
             "merged": count(extraction.get("merged")),
             "extraction_fallback": str(extraction.get("fallback") or ""),
             "readers": {str(k): str(v) for k, v in readers.items()} if isinstance(readers, dict) else {},
+            "chunkers": {str(k): str(v) for k, v in chunkers.items()} if isinstance(chunkers, dict) else {},
             "ocr_documents": [str(name) for name in scanned] if isinstance(scanned, list) else [],
         }
 
