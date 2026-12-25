@@ -139,3 +139,16 @@ Un testeur charge un PDF ou un document Word avec des titres, des tableaux et de
 - Les schémas et illustrations ne sont pas interprétés : seul le texte qu'ils contiennent est lu.
 - L'écran change peu : formats acceptés au dépôt, mode d'extraction et nombre de passages affichés. La génération des cas de test et l'envoi vers Xray ne changent pas.
 - Docling alourdit l'image du worker (modèles d'analyse de mise en page) et rend l'ingestion d'un gros PDF plus lente que la lecture actuelle.
+
+## Amendement du 2026-12-25 : le document entier à chaque appel
+
+Après relecture critique de l'approche, Fares a demandé d'implémenter la meilleure approche (« implémente la meilleure approche que tu jugeras nécessaire »). Ce qui change :
+
+- **FR-009 amendée** : le seuil du passage unique passe à 40 000 caractères par défaut. C'est la longueur de la réponse qui limite un appel unique ; une réponse coupée fait basculer sur la lecture par parties.
+- **FR-019** : au-dessus du seuil et jusqu'à une taille réglable (400 000 caractères par défaut), chaque partie MUST être lue avec le document entier fourni au modèle, pour que les définitions, renvois et exceptions donnés ailleurs soient compris. Le document entier MUST être envoyé comme préfixe identique d'un appel à l'autre, pour être lu depuis le cache de prompt.
+- **FR-020** : au-delà de cette taille, chaque partie MUST recevoir au moins le plan du document.
+- **FR-021** : une partie d'une taille notable qui ne donne aucune exigence MUST être relue une fois (contrôle de complétude).
+- **FR-022** : la recherche par les mots MUST tenir compte de la rareté des termes dans la campagne.
+- **SC-009** : sur une spécification au-dessus du seuil, tous les appels d'extraction reçoivent le même document entier, et le premier est lancé seul avant les autres.
+
+Non mesuré : le gain de qualité face au découpage simple et le coût réel avec cache, à comparer sur la spécification de 88 000 caractères.

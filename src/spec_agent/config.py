@@ -58,8 +58,13 @@ class Settings:
     # Agent QA : base PostgreSQL (extension pgvector) où sont rangés les passages des documents.
     qa_database_url: str = ""
     # Jusqu'à cette taille (caractères), la spécification est lue en un seul appel ; au-delà,
-    # elle est lue par parties puis les exigences relevées sont consolidées.
-    qa_single_pass_max_chars: int = 20_000
+    # elle est lue par parties puis les exigences relevées sont consolidées. C'est la longueur de
+    # la réponse qui limite un appel unique, pas celle du document : une réponse coupée fait
+    # basculer sur la lecture par parties.
+    qa_single_pass_max_chars: int = 40_000
+    # Au-delà du seuil et jusqu'à cette taille, chaque partie est lue avec le document entier sous
+    # les yeux du modèle (mis en cache de prompt). Plus long : lecture par parties, avec le plan seul.
+    qa_context_max_chars: int = 400_000
     # Lecture des PDF, Word, PowerPoint et HTML par Docling (sinon lecture simple).
     qa_docling: bool = True
     # Reconnaissance de caractères sur les pages sans couche de texte.
@@ -114,7 +119,8 @@ def load_settings() -> Settings:
         review_reasoning_coherence=_env("REVIEW_REASONING_COHERENCE", "low").lower(),
         embedding_model=_env("EMBEDDING_MODEL"),
         qa_database_url=_env("QA_DATABASE_URL"),
-        qa_single_pass_max_chars=int(_env("QA_SINGLE_PASS_MAX_CHARS", "20000")),
+        qa_single_pass_max_chars=int(_env("QA_SINGLE_PASS_MAX_CHARS", "40000")),
+        qa_context_max_chars=int(_env("QA_CONTEXT_MAX_CHARS", "400000")),
         qa_docling=_env("QA_DOCLING", "true").lower() not in ("0", "false", "no"),
         qa_ocr=_env("QA_OCR", "true").lower() not in ("0", "false", "no"),
         qa_ocr_languages=tuple(code.strip().lower() for code in _env("QA_OCR_LANGUAGES", "fr,en").split(",") if code.strip()),

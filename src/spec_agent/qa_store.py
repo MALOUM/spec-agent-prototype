@@ -9,7 +9,8 @@ Deux recherches, toutes deux faites par la base :
 
 - par le **sens** : distance cosinus entre le vecteur de la requête et celui des passages
   (parcours exact : quelques milliers de passages par campagne, pas besoin d'index approché) ;
-- par les **mots** : recherche plein texte sur les mots normalisés (sans accents ni mots vides).
+- par les **mots** : recherche plein texte sur les mots normalisés (sans accents ni mots vides),
+  chaque mot pesant selon sa rareté dans la campagne.
 
 Les vecteurs voyagent sous leur forme texte (`[0.1,0.2]`) : aucun adaptateur à installer.
 """
@@ -221,15 +222,23 @@ class PgChunkStore:
         words = [word for word in dict.fromkeys(words) if word.replace("_", "").isalnum()][:64]
         if not words:
             return []
-        # Un passage qui contient l'un des mots est candidat ; le classement favorise ceux qui en
-        # contiennent plusieurs, proches les uns des autres, à longueur égale (normalisation 1).
-        query = " | ".join(words)
+        # Un passage qui contient l'un des mots est candidat. Chaque mot compte selon sa rareté dans
+        # la campagne (poids IDF, comme BM25) et sa fréquence dans le passage, rapportée à la
+        # longueur de celui-ci (`ts_rank`, normalisation 1) : un terme précis, un code ou un nom
+        # de champ pèse plus qu'un mot présent partout.
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT doc_id, position FROM qa_chunks, to_tsquery('simple', %s) AS query "
-                "WHERE campaign_id = %s AND tsv @@ query AND (%s::text[] IS NULL OR role = ANY(%s)) "
-                "ORDER BY ts_rank_cd(tsv, query, 1) DESC, id LIMIT %s",
-                (query, campaign_id, self._roles(roles), self._roles(roles), limit),
+                "WITH terms AS (SELECT to_tsquery('simple', word) AS query FROM unnest(%s::text[]) AS word), "
+                "total AS (SELECT count(*)::float AS n FROM qa_chunks WHERE campaign_id = %s), "
+                "weights AS ("
+                "  SELECT terms.query, ln(1 + (total.n - count(c.id) + 0.5) / (count(c.id) + 0.5)) AS idf "
+                "  FROM terms CROSS JOIN total JOIN qa_chunks c ON c.campaign_id = %s AND c.tsv @@ terms.query "
+                "  GROUP BY terms.query, total.n) "
+                "SELECT c.doc_id, c.position FROM qa_chunks c JOIN weights ON c.tsv @@ weights.query "
+                "WHERE c.campaign_id = %s AND (%s::text[] IS NULL OR c.role = ANY(%s)) "
+                "GROUP BY c.id, c.doc_id, c.position "
+                "ORDER BY sum(weights.idf * ts_rank(c.tsv, weights.query, 1)) DESC, c.id LIMIT %s",
+                (words, campaign_id, campaign_id, campaign_id, self._roles(roles), self._roles(roles), limit),
             ).fetchall()
         return [(doc_id, position) for doc_id, position in rows]
 

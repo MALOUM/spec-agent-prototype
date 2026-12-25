@@ -119,7 +119,7 @@ def long_spec() -> str:
         parts += [
             f"Règle {n} du chapitre {chapter} : le système contrôle la valeur saisie, refuse la demande si elle "
             f"dépasse le seuil numéro {n} et affiche le message prévu pour ce cas à l'utilisateur concerné.\n"
-            for n in range(1, 16)
+            for n in range(1, 31)
         ]
     parts += ["## Connexion (rappel)", "", "Rappel : le système bloque le compte pendant 15 minutes après 5 échecs de connexion.", ""]
     return "\n".join(parts)
@@ -180,11 +180,12 @@ def agent_qa(call) -> None:
     archive = zipfile.ZipFile(io.BytesIO(call("GET", f"/qa/campaigns/{campaign['id']}/export").content))
     assert len(archive.namelist()) == 2 and any("Relu, " in archive.read(n).decode() for n in archive.namelist())
 
-    # Spécification longue : lue par parties, puis les exigences relevées deux fois sont réunies.
+    # Spécification longue : lue par parties, le document entier joint à chacune, puis les exigences
+    # relevées deux fois sont réunies.
     spec = long_spec()
     long = call("POST", "/qa/campaigns", 201, json={"name": "Parcours QA long", "spec": upload("portail-long.md", spec), "context": []}).json()
     summary = wait(long["id"], "extraction sur une spécification longue")["summary"]
-    assert summary.get("extraction_mode") == "map_reduce" and summary.get("extraction_groups", 0) >= 2, summary
+    assert summary.get("extraction_mode") == "in_context" and summary.get("extraction_groups", 0) >= 2, summary
     merged = [r for r in call("GET", f"/qa/campaigns/{long['id']}/requirements").json() if len(r.get("sources") or []) > 1]
     assert summary.get("merged", 0) >= 1 and merged, f"aucune exigence répétée n'a été réunie : {summary}"
     assert {s["section_title"] for s in merged[0]["sources"]} == {"Connexion", "Connexion (rappel)"}, merged[0]["sources"]

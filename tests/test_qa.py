@@ -478,11 +478,11 @@ def test_groups_already_read_are_kept_when_the_task_is_replayed(campaign, monkey
     real = qa._extract_group
     calls: list[str] = []
 
-    def flaky(settings, document, outline, group, language, sections=None):
+    def flaky(settings, document, outline, group, language, sections=None, **more):
         calls.append(group[0].title)
         if group[0].title == "Virements" and calls.count("Virements") == 1:
             raise RuntimeError("panne passagère")
-        return real(settings, document, outline, group, language, sections)
+        return real(settings, document, outline, group, language, sections, **more)
 
     monkeypatch.setattr(qa, "_extract_group", flaky)
     monkeypatch.setattr(qa.group_sections, "__defaults__", (150,))

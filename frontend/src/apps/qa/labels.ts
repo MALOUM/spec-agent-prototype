@@ -37,9 +37,11 @@ export const DOCUMENT_TYPES_LABEL = "Markdown, texte, Word (.docx), PDF, PowerPo
 /** Comment la spécification a été lue, d'après le résumé de la campagne. */
 export function extractionLabel(summary: { extraction_mode?: string; extraction_groups?: number; merged?: number }): string {
   if (summary.extraction_mode === "single_pass") return "lue en un seul passage";
-  if (summary.extraction_mode === "map_reduce") {
+  if (summary.extraction_mode === "in_context" || summary.extraction_mode === "map_reduce") {
     const parts = summary.extraction_groups ? `lue en ${summary.extraction_groups} parties` : "lue par parties";
-    return summary.merged ? `${parts}, ${summary.merged} doublon${summary.merged > 1 ? "s" : ""} réuni${summary.merged > 1 ? "s" : ""}` : parts;
+    // "map_reduce" : document trop long pour être joint en entier à chaque partie.
+    const how = summary.extraction_mode === "map_reduce" ? `${parts} (plan seul)` : parts;
+    return summary.merged ? `${how}, ${summary.merged} doublon${summary.merged > 1 ? "s" : ""} réuni${summary.merged > 1 ? "s" : ""}` : how;
   }
   return "";
 }

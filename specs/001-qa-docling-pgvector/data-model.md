@@ -37,7 +37,7 @@ Champs ajoutés, les autres ne changent pas :
 - `sources` : liste de sources (même forme que `source`). Une exigence fusionnée garde celles de toutes les candidates. `source` reste la première, pour l'écran actuel.
 - `merged_from` : nombre de candidates fusionnées (absent ou 1 : aucune fusion).
 
-En tête du fichier : `extraction` = `{ "mode": "single_pass" | "map_reduce", "chars": n, "threshold": n, "groups": n, "candidates": n, "merged": n, "fallback": "" | "truncated" | "reduce_failed" }`.
+En tête du fichier : `extraction` = `{ "mode": "single_pass" | "in_context" | "map_reduce", "chars": n, "threshold": n, "groups": n, "rechecked": n, "candidates": n, "merged": n, "fallback": "" | "truncated" | "reduce_failed" }`. `in_context` : lu par parties, le document entier joint à chacune ; `map_reduce` : par parties, avec le plan seul.
 
 ## Résumé de la campagne (`summary`, lu par l'écran)
 
@@ -48,7 +48,8 @@ Ajoutés : `extraction_mode`, `extraction_groups`, `merged`, `extraction_fallbac
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `QA_DATABASE_URL` | base `specagent` de la pile | Passages |
-| `QA_SINGLE_PASS_MAX_CHARS` | `20000` | Seuil un seul passage / map-reduce |
+| `QA_SINGLE_PASS_MAX_CHARS` | `40000` | Seuil un seul passage / lecture par parties |
+| `QA_CONTEXT_MAX_CHARS` | `400000` | Taille jusqu'à laquelle le document entier est joint à chaque partie |
 | `QA_DOCLING` | `true` | Lecture par Docling (sinon lecture simple) |
 | `QA_OCR` | `true` | Reconnaissance de caractères |
 | `QA_OCR_LANGUAGES` | `fr,en` | Langues de l'OCR |

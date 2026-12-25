@@ -88,3 +88,12 @@ Livrable intermédiaire après la phase 5 : pgvector et les deux modes d'extract
 - T008 : le test de contrat des colonnes est dans `tests/test_qa_store.py`, avec les tests sur PostgreSQL.
 - T009 : le worker attend `db-init` (extension créée), pas l'API ; une table encore absente donne un message clair.
 - T020 : le modèle désigne les fusions sans réécrire d'énoncé.
+
+## Phase 8 : amendement du 2026-12-25 (document entier à chaque appel)
+
+- [x] T033 `_complete` accepte un contexte commun, envoyé comme préfixe mis en cache, dans `src/spec_agent/index.py`
+- [x] T034 Mode `in_context`, prompt `qa-extract-in-context`, premier appel seul puis parallèle, dans `src/spec_agent/qa_extract.py`, `qa.py`, `prompts.py`
+- [x] T035 Contrôle de complétude (partie sans exigence relue une fois) dans `src/spec_agent/qa.py`
+- [x] T036 Seuil à 40 000, `QA_CONTEXT_MAX_CHARS`, dans `config.py`, `docker-compose.yml`, `.env.example`
+- [x] T037 Poids de rareté des mots dans la recherche lexicale, dans `src/spec_agent/qa_store.py`
+- [x] T038 Tests (`tests/test_qa_extract.py`, `tests/test_qa_store.py`), écrans, parcours, README

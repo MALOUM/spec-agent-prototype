@@ -31,6 +31,7 @@ from .qa_docs import Chunk, DocSection, DocumentError, chunk_document, read_docu
 from .qa_extract import (  # noqa: F401 - noms gardés ici pour les appelants et les tests
     EXTRACT_GROUP_CHARS,
     EXTRACT_MIN_CHARS,
+    IN_CONTEXT,
     MAP_REDUCE,
     MAX_REQUIREMENTS,
     PRIORITIES,
@@ -217,7 +218,7 @@ def extract_requirements(
     usage: dict = {}
     found: list[dict] = []
     threshold = settings.qa_single_pass_max_chars
-    extraction = {"mode": SINGLE_PASS, "chars": 0, "threshold": threshold, "groups": 0, "candidates": 0, "merged": 0, "fallback": ""}
+    extraction = {"mode": SINGLE_PASS, "chars": 0, "threshold": threshold, "groups": 0, "rechecked": 0, "candidates": 0, "merged": 0, "fallback": ""}
     with runctx.bind(campaign_id, "exigences", prompts=prompts.store(settings).resolve_all()):
         live.emit("scope_start", title="Extraction des exigences")
         if attempt:
@@ -228,20 +229,26 @@ def extract_requirements(
                 sections = _sections_of(storage, campaign_id, document)
                 chars = sum(len(section.text) for section in sections)
                 extraction["chars"] += chars
-                mode = choose_mode(chars, threshold)
+                mode = choose_mode(chars, threshold, settings.qa_context_max_chars)
                 if mode == SINGLE_PASS:
-                    items, counts, mode = _single_pass(settings, storage, prefix, document, sections, language, extraction)
+                    items, counts, done = _single_pass(settings, storage, prefix, document, sections, language, extraction)
                     found += items
                     add_usage(usage, counts)
-                if mode == MAP_REDUCE:
-                    extraction["mode"] = MAP_REDUCE
-                    items, counts, groups = _map(settings, storage, prefix, document, sections, language)
+                    if not done:  # réponse coupée : lecture par parties, le document entier restant joint
+                        mode = choose_mode(threshold + 1, threshold, max(settings.qa_context_max_chars, chars))
+                if mode != SINGLE_PASS:
+                    # Un document lu avec son plan seul l'emporte dans le résumé : c'est le mode le moins sûr.
+                    extraction["mode"] = MAP_REDUCE if MAP_REDUCE in (mode, extraction["mode"]) else IN_CONTEXT
+                    items, counts, groups, rechecked = _map(
+                        settings, storage, prefix, document, sections, language, in_context=mode == IN_CONTEXT
+                    )
                     extraction["groups"] += groups
+                    extraction["rechecked"] += rechecked
                     found += items
                     add_usage(usage, counts)
             found = qa_extract.dedupe(found)
             extraction["candidates"] = len(found)
-            if extraction["mode"] == MAP_REDUCE and len(found) > 1:
+            if extraction["mode"] != SINGLE_PASS and len(found) > 1:
                 live.status(f"Consolidation : {len(found)} exigences relevées, recherche de celles qui se répètent")
                 try:
                     found, details, counts = qa_extract.consolidate(settings, found, language)
@@ -289,56 +296,84 @@ def extract_requirements(
 
 def _single_pass(
     settings: Settings, storage: Storage, prefix: str, document: dict, sections: list[DocSection], language: str, extraction: dict
-) -> tuple[list[dict], dict, str]:
-    """Document sous le seuil : un seul appel. Rend le mode finalement suivi (bascule si la réponse est coupée)."""
+) -> tuple[list[dict], dict, bool]:
+    """Document sous le seuil : un seul appel. Rend aussi `False` si la réponse est coupée (rien n'est gardé)."""
     digest = hashlib.sha256("\x00".join([language, "single", *(s.id + s.text for s in sections)]).encode()).hexdigest()[:20]
     key = f"{prefix}/extract/{document['id']}-{digest}.json"
     saved = storage.get_json(key) if storage.exists(key) else None
     if isinstance(saved, dict) and isinstance(saved.get("items"), list):
         live.status(f"« {document['filename']} » : {len(saved['items'])} exigence(s), déjà lues")
-        return saved["items"], {}, SINGLE_PASS
+        return saved["items"], {}, True
     live.status(f"« {document['filename']} » : lu en un seul passage ({len(sections)} sections)")
     try:
         items, counts = qa_extract.extract_single_pass(settings, document, sections, language)
     except TruncatedAnswer:
         extraction["fallback"] = "truncated"
         live.status(f"« {document['filename']} » : réponse trop longue pour un seul passage, lecture par parties", level="warn")
-        return [], {}, MAP_REDUCE
+        return [], {}, False
     storage.put_json(key, {"items": items})
     live.status(f"« {document['filename']} » : {len(items)} exigence(s)")
-    return items, counts, SINGLE_PASS
+    return items, counts, True
 
 
 def _map(
-    settings: Settings, storage: Storage, prefix: str, document: dict, sections: list[DocSection], language: str
-) -> tuple[list[dict], dict, int]:
-    """Document au-dessus du seuil : lu par groupes de sections en parallèle. Rend aussi le nombre de groupes."""
+    settings: Settings,
+    storage: Storage,
+    prefix: str,
+    document: dict,
+    sections: list[DocSection],
+    language: str,
+    in_context: bool = False,
+) -> tuple[list[dict], dict, int, int]:
+    """Document au-dessus du seuil : lu par groupes de sections. Rend (exigences, usage, groupes, groupes relus).
+
+    `in_context` : chaque appel reçoit le document entier avant sa portion. Le premier groupe est
+    alors lu seul, pour écrire le cache de prompt que les suivants, lancés en parallèle, relisent."""
     groups = group_sections(sections)
     outline = [section.title for section in sections]
     whole = {section.id: section for section in sections}
-    live.status(f"« {document['filename']} » : lu en {len(groups)} parties ({len(sections)} sections)")
+    context = qa_extract.document_context(document, sections) if in_context else ""
+    live.status(
+        f"« {document['filename']} » : lu en {len(groups)} parties ({len(sections)} sections), "
+        + ("le document entier joint à chacune" if in_context else "avec le plan du document")
+    )
 
-    def work(group: list[DocSection]) -> tuple[list[dict], dict]:
+    def work(group: list[DocSection]) -> tuple[list[dict], dict, int]:
         titles = ", ".join(dict.fromkeys(section.title for section in group))[:120]
         # Un groupe déjà lu (tentative précédente de la tâche) n'est pas redemandé au modèle.
-        digest = hashlib.sha256("\x00".join([language, *(s.id + s.text for s in group)]).encode()).hexdigest()[:20]
+        mode = "context" if in_context else "plan"
+        digest = hashlib.sha256("\x00".join([language, mode, *(s.id + s.text for s in group)]).encode()).hexdigest()[:20]
         key = f"{prefix}/extract/{document['id']}-{digest}.json"
         saved = storage.get_json(key) if storage.exists(key) else None
         if isinstance(saved, dict) and isinstance(saved.get("items"), list):
             live.status(f"{titles} : {len(saved['items'])} exigence(s), déjà lues")
-            return saved["items"], {}
-        items, counts = _extract_group(settings, document, outline, group, language, whole)
+            return saved["items"], {}, 0
+        items, counts = _extract_group(settings, document, outline, group, language, whole, context=context)
+        rechecked = 0
+        if not items and sum(len(section.text) for section in group) >= qa_extract.RECHECK_MIN_CHARS:
+            # Contrôle de complétude : une partie de cette taille sans exigence est relue une fois.
+            rechecked = 1
+            live.status(f"{titles} : aucune exigence, partie relue")
+            items, more = _extract_group(
+                settings, document, outline, group, language, whole, context=context, note=qa_extract.RECHECK_NOTE
+            )
+            add_usage(counts, more)
         storage.put_json(key, {"items": items})
         live.status(f"{titles} : {len(items)} exigence(s)")
-        return items, counts
+        return items, counts, rechecked
 
     found: list[dict] = []
     usage: dict = {}
+    relus = 0
+    carried = runctx.carry(work)
+    results = [carried(groups[0])] if in_context and groups else []
     with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
-        for items, counts in pool.map(runctx.carry(work), groups):
-            found += items
-            add_usage(usage, counts)
-    return found, usage, len(groups)
+        results += list(pool.map(carried, groups[len(results) :]))
+    for items, counts, rechecked in results:
+        found += items
+        add_usage(usage, counts)
+        relus += rechecked
+    return found, usage, len(groups), relus
 
 
 def summarize_requirements(requirements: list[dict]) -> dict:

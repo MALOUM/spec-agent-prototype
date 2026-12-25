@@ -2,9 +2,13 @@
 
 - **Un seul passage** : sous le seuil `QA_SINGLE_PASS_MAX_CHARS`, le document entier est confié au
   modèle en un appel. Il voit toutes les sections à la fois et ne relève chaque règle qu'une fois.
-- **Map puis reduce** : au-dessus, le document est lu par groupes de sections en parallèle (map).
-  Une règle répétée dans deux chapitres sort alors deux fois, avec des mots différents : les
-  exigences relevées sont ensuite **consolidées** (reduce). Le programme regroupe celles qui se
+- **Par parties, puis consolidation** : au-dessus, le document est lu par groupes de sections en
+  parallèle. Chaque appel reçoit le **document entier** (préfixe commun, mis en cache de prompt :
+  les appels suivants le relisent à tarif réduit) puis la portion à analyser : le modèle garde les
+  définitions, les renvois et les exceptions sous les yeux, et seule la réponse est découpée. Si
+  le document dépasse `QA_CONTEXT_MAX_CHARS`, chaque partie ne reçoit que le plan du document.
+  Une partie qui ne donne aucune exigence est relue une fois (contrôle de complétude). Une règle
+  répétée dans deux chapitres sort deux fois : les exigences relevées sont ensuite **consolidées**. Le programme regroupe celles qui se
   ressemblent, le modèle dit lesquelles énoncent la même règle, et le programme applique ses
   fusions après contrôle : une fusion ne peut ni inventer ni perdre une exigence, et l'exigence
   gardée conserve toutes les sources.
@@ -34,7 +38,16 @@ EXTRACT_MIN_CHARS = 1_200
 MAX_REQUIREMENTS = 400
 
 SINGLE_PASS = "single_pass"
+# Lecture par parties, chacune avec le document entier sous les yeux du modèle.
+IN_CONTEXT = "in_context"
+# Lecture par parties avec le seul plan du document (document trop long pour le contexte du modèle).
 MAP_REDUCE = "map_reduce"
+# Une partie d'au moins cette taille qui ne donne aucune exigence est relue une fois.
+RECHECK_MIN_CHARS = 600
+RECHECK_NOTE = (
+    "Contrôle : un premier passage n'a relevé aucune exigence dans cette portion. Relis-la attentivement. "
+    "Si elle n'en énonce vraiment aucune (historique, présentation, sommaire), réponds par une liste vide."
+)
 
 # Consolidation : deux exigences sont candidates à la fusion si leurs énoncés partagent cette part
 # de leurs mots (indice de Jaccard), ou si leurs vecteurs sont à cette proximité (cosinus).
@@ -155,24 +168,36 @@ def _extract_group(
     language: str,
     sections: dict[str, DocSection] | None = None,
     split: bool = True,
+    context: str = "",
+    note: str = "",
 ) -> tuple[list[dict], dict]:
     """Exigences d'un groupe de sections. Une réponse coupée par la limite de sortie fait redécouper
     le groupe en deux plutôt que redemander la même chose ; `sections` porte les sections entières,
     pour retrouver les extraits cités. Avec `split=False` (document lu en un seul passage), une
     réponse coupée lève `TruncatedAnswer` : l'appelant bascule sur la lecture par groupes."""
     body = "\n\n".join(f'<section id="{s.id}" titre="{s.title}">\n{s.text}\n</section>' for s in group)
-    user = (
-        f"Document : {document['filename']}\nPlan du document :\n"
-        + "\n".join(f"- {title}" for title in outline)
-        + f"\n\nSections à analyser :\n\n{body}"
-    )
+    if context:
+        # Le document entier précède (préfixe commun à tous les appels, mis en cache) : seule la
+        # portion change d'un appel à l'autre.
+        prompt = prompts.QA_EXTRACT_CONTEXT
+        user = f"PORTION à analyser dans cet appel :\n\n{body}"
+    else:
+        prompt = prompts.QA_EXTRACT
+        user = (
+            f"Document : {document['filename']}\nPlan du document :\n"
+            + "\n".join(f"- {title}" for title in outline)
+            + f"\n\nSections à analyser :\n\n{body}"
+        )
+    if note:
+        user += f"\n\n{note}"
     by_id = {section.id: section for section in group} | (sections or {})
     limit = max(settings.llm_max_tokens, 8000)
     last_error: Exception | None = None
     usage: dict = {}
     for _ in range(2):  # une réponse illisible (hors coupure) est redemandée une fois
         text, counts = _complete(
-            settings, settings.llm_model, prompts.render(prompts.QA_EXTRACT, language=language), user, limit, "extraction des exigences"
+            settings, settings.llm_model, prompts.render(prompt, language=language), user, limit, "extraction des exigences",
+            **({"context": context} if context else {}),
         )
         add_usage(usage, counts)
         truncated = counts.get("outputTokens", 0) >= limit
@@ -197,7 +222,7 @@ def _extract_group(
         live.status(f"{group[0].title[:80]} : réponse trop longue, texte redécoupé en {len(halves)}", level="warn")
         found = []
         for half in halves:
-            items, more = _extract_group(settings, document, outline, half, language, sections)
+            items, more = _extract_group(settings, document, outline, half, language, sections, context=context, note=note)
             found += items
             add_usage(usage, more)
         return found, usage
@@ -226,9 +251,20 @@ def number_requirements(found: list[dict], *, deduplicate: bool = True) -> list[
 # -- choix du mode ---------------------------------------------------------------------
 
 
-def choose_mode(chars: int, threshold: int) -> str:
-    """Un seul passage jusqu'au seuil inclus, lecture par groupes puis consolidation au-delà."""
-    return SINGLE_PASS if chars <= threshold else MAP_REDUCE
+def choose_mode(chars: int, threshold: int, context_limit: int = 0) -> str:
+    """Un seul passage jusqu'au seuil inclus. Au-delà, lecture par parties puis consolidation :
+    avec le document entier joint à chaque partie tant qu'il tient sous `context_limit`, avec son
+    plan seul ensuite."""
+    if chars <= threshold:
+        return SINGLE_PASS
+    return IN_CONTEXT if chars <= context_limit else MAP_REDUCE
+
+
+def document_context(document: dict, sections: list[DocSection]) -> str:
+    """Le document entier, tel qu'il est joint à chaque appel : identique d'un appel à l'autre,
+    pour être lu depuis le cache de prompt."""
+    body = "\n\n".join(f"## {section.title}\n\n{section.text}" for section in sections)
+    return f"DOCUMENT ENTIER : {document['filename']}\n\n<document>\n{body}\n</document>"
 
 
 def extract_single_pass(

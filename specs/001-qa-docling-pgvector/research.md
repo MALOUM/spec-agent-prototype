@@ -49,3 +49,13 @@ Vérifié le 2026-12-25 (documentation Docling, index PyPI). Rien n'a encore ét
 ## 6. Campagnes existantes
 
 - **Décision** : pas de migration des index S3. Si `qa_chunks` n'a aucune ligne pour une campagne, l'ingestion est rejouée à partir des textes déjà lus (`text.md` sur S3), sans relire les originaux.
+
+## 7. Amendement : lecture par parties avec le document entier (2026-12-25)
+
+- **Décision** : au-dessus du seuil, chaque appel reçoit le document entier puis sa portion (`IN_CONTEXT`). Le découpage par parties avec le plan seul (`MAP_REDUCE`) ne sert plus qu'aux documents qui dépassent `QA_CONTEXT_MAX_CHARS`.
+- **Pourquoi** : le défaut du map-reduce est que chaque partie est lue sans son contexte (définitions, exceptions, renvois), et la consolidation ne répare que les doublons. Garder le document sous les yeux du modèle supprime ce défaut au lieu de le compenser. Ce qui limite un appel est la longueur de la réponse : on ne découpe donc que la réponse.
+- **Coût** : le document est un préfixe identique d'un appel à l'autre. Pour Claude, il porte une marque de cache (`cache_control`) ; les autres fournisseurs reconnaissent seuls un préfixe répété. Le premier appel est lancé seul pour écrire le cache, les suivants en parallèle. Sans cache, le document est relu à plein tarif à chaque appel.
+- **Complétude** : une partie d'au moins 600 caractères sans exigence est relue une fois, avec une consigne qui le dit.
+- **Recherche par les mots** : poids IDF par mot, calculé dans la requête SQL (rareté dans la campagne), multiplié par `ts_rank`. Remplace le classement `ts_rank_cd` sans pondération.
+- **Alternatives écartées** : résumé et glossaire joints à chaque partie (perd de l'information, un appel de plus) ; un premier appel qui propose le plan d'un document sans titres (à faire si les spécifications réelles en ont besoin).
+- **Non mesuré** : qualité et coût face au découpage simple.

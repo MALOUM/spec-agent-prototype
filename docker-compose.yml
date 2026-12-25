@@ -23,9 +23,11 @@ x-app-env: &app-env
   # (sinon la recherche dans les documents reste lexicale).
   EMBEDDING_MODEL: ${EMBEDDING_MODEL:+openai/spec-embedder}
   # Agent QA : passages des documents dans pgvector (base de l'application), lecture par Docling,
-  # reconnaissance de caractères, et taille sous laquelle la spécification est lue en un seul appel.
+  # reconnaissance de caractères, taille sous laquelle la spécification est lue en un seul appel, et
+  # taille jusqu'à laquelle le document entier est joint à chaque partie d'une lecture par parties.
   QA_DATABASE_URL: ${QA_DATABASE_URL:-postgresql://specagent:specagent@postgres:5432/specagent}
-  QA_SINGLE_PASS_MAX_CHARS: ${QA_SINGLE_PASS_MAX_CHARS:-20000}
+  QA_SINGLE_PASS_MAX_CHARS: ${QA_SINGLE_PASS_MAX_CHARS:-40000}
+  QA_CONTEXT_MAX_CHARS: ${QA_CONTEXT_MAX_CHARS:-400000}
   QA_DOCLING: ${QA_DOCLING:-true}
   QA_OCR: ${QA_OCR:-true}
   QA_OCR_LANGUAGES: ${QA_OCR_LANGUAGES:-fr,en}

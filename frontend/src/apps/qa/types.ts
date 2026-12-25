@@ -28,7 +28,7 @@ export interface CampaignSummary {
   search_mode?: string;
   /** Passages des documents enregistrés en base (pgvector). */
   passages?: number;
-  /** "single_pass" : spécification lue en un appel ; "map_reduce" : lue par parties puis consolidée. */
+  /** "single_pass" : lue en un appel ; "in_context" : par parties, document entier joint ; "map_reduce" : par parties, plan seul. */
   extraction_mode?: string;
   extraction_groups?: number;
   /** Exigences relevées deux fois et réunies par la consolidation. */

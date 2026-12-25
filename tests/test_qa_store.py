@@ -108,6 +108,23 @@ def test_word_search_ranks_the_matching_passage_and_filters_by_role(store):
     assert store.search_words("c1", ["a'); DROP TABLE qa_chunks; --"], 5) == []
 
 
+def test_a_rare_word_weighs_more_than_a_word_found_everywhere(store):
+    store, _ = store
+    texts = [
+        "Le système contrôle la demande. Le système répond. Le système journalise. Le système notifie.",
+        "Le système refuse un IBAN trop court.",
+        "Le système affiche le solde. Le système affiche l'historique.",
+    ]
+    chunks = [
+        qa_docs.Chunk(id=f"d:{n}", doc_id="d", filename="s.md", role="spec", section_id="s", section_title="S", path="S", text=text)
+        for n, text in enumerate(texts)
+    ]
+    _write(store, "c1", chunks)
+    found = store.search_words("c1", qa_rag.tokenize("le système vérifie l'IBAN"), 3)
+    assert found[0] == ("d", 1), "le passage qui porte le mot rare passe devant ceux qui répètent le mot commun"
+    assert len(found) == 3
+
+
 def test_vector_search_orders_by_cosine_distance_and_ignores_other_models(store):
     store, _ = store
     spec, context = _chunks()

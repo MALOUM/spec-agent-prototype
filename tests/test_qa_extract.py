@@ -20,11 +20,13 @@ L'utilisateur se connecte avec son adresse électronique et son mot de passe. Ap
 # -- choix du mode -----------------------------------------------------------------
 
 
-def test_mode_is_single_pass_up_to_the_threshold_included():
-    assert qa_extract.choose_mode(20_000, 20_000) == "single_pass"
-    assert qa_extract.choose_mode(20_001, 20_000) == "map_reduce"
-    assert qa_extract.choose_mode(0, 20_000) == "single_pass"
-    assert _settings().qa_single_pass_max_chars == 20_000
+def test_mode_follows_the_size_of_the_specification():
+    assert qa_extract.choose_mode(40_000, 40_000, 400_000) == "single_pass"
+    assert qa_extract.choose_mode(40_001, 40_000, 400_000) == "in_context"
+    assert qa_extract.choose_mode(400_000, 40_000, 400_000) == "in_context"
+    assert qa_extract.choose_mode(400_001, 40_000, 400_000) == "map_reduce"
+    assert qa_extract.choose_mode(0, 40_000) == "single_pass" and qa_extract.choose_mode(50_000, 40_000) == "map_reduce"
+    assert _settings().qa_single_pass_max_chars == 40_000 and _settings().qa_context_max_chars == 400_000
 
 
 def test_a_short_specification_is_read_in_one_call(campaign, monkeypatch):  # noqa: F811
@@ -36,10 +38,10 @@ def test_a_short_specification_is_read_in_one_call(campaign, monkeypatch):  # no
     assert calls == ["extraction des exigences"], "un seul appel au modèle pour un document sous le seuil"
     data = storage.get_json("qa/c1/requirements.json")
     assert data["extraction"] == {
-        "mode": "single_pass", "chars": data["extraction"]["chars"], "threshold": 20_000,
-        "groups": 0, "candidates": 6, "merged": 0, "fallback": "",
+        "mode": "single_pass", "chars": data["extraction"]["chars"], "threshold": 40_000,
+        "groups": 0, "rechecked": 0, "candidates": 6, "merged": 0, "fallback": "",
     }
-    assert 0 < data["extraction"]["chars"] <= 20_000 and summary["extraction_mode"] == "single_pass"
+    assert 0 < data["extraction"]["chars"] <= 40_000 and summary["extraction_mode"] == "single_pass"
     assert {r["source"]["section_id"] for r in data["requirements"]} == {"connexion", "virements", "historique"}
     assert all(r["source"]["quote_found"] for r in data["requirements"])
     # Rejouée, la tâche ne redemande rien au modèle.
@@ -65,8 +67,8 @@ def test_a_truncated_single_pass_falls_back_to_reading_by_parts(campaign, monkey
     summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
     extraction = storage.get_json("qa/c1/requirements.json")["extraction"]
     assert sizes[0] == 3 and sizes.count(3) == 1, "le document entier n'est demandé qu'une fois"
-    assert extraction["mode"] == "map_reduce" and extraction["fallback"] == "truncated" and extraction["groups"] >= 2
-    assert summary["requirements"] == 6 and summary["extraction_mode"] == "map_reduce"
+    assert extraction["mode"] == "in_context" and extraction["fallback"] == "truncated" and extraction["groups"] >= 2
+    assert summary["requirements"] == 6 and summary["extraction_mode"] == "in_context"
 
 
 # -- consolidation -----------------------------------------------------------------
@@ -146,20 +148,138 @@ def test_consolidation_only_sends_look_alikes_and_cannot_invent(monkeypatch):
     assert alone == found[:2] and sent == [] and details["merged"] == 0
 
 
-def test_a_long_specification_is_read_by_parts_then_consolidated(campaign):  # noqa: F811
+def test_a_long_specification_is_read_by_parts_with_the_whole_document_then_consolidated(campaign, monkeypatch):  # noqa: F811
     settings, storage, documents, redis = campaign
     settings = type(settings)(**{**settings.__dict__, "qa_single_pass_max_chars": 200})
     storage.put_text("qa/c1/documents/spec/original.md", LONG_SPEC)
+    monkeypatch.setattr(qa.group_sections, "__defaults__", (300,))
+    real = qa_extract._complete
+    calls = []
+
+    def spy(*args, **kwargs):
+        if args[5] == "extraction des exigences":
+            calls.append((kwargs.get("context", ""), args[3], args[2]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(qa_extract, "_complete", spy)
     summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
     data = storage.get_json("qa/c1/requirements.json")
     extraction = data["extraction"]
-    assert extraction["mode"] == "map_reduce" and extraction["groups"] >= 1 and extraction["fallback"] == ""
+    assert extraction["mode"] == "in_context" and extraction["groups"] == len(calls) >= 3 and extraction["fallback"] == ""
+    # Chaque appel reçoit le même document entier, puis sa seule portion.
+    contexts = {context for context, _, _ in calls}
+    assert len(contexts) == 1 and all(title in next(iter(contexts)) for title in ("## Connexion", "## Virements", "## Connexion (rappel)"))
+    assert all(user.startswith("PORTION à analyser") and 1 <= user.count("<section id=") < 4 for _, user, _ in calls)
+    assert all("DOCUMENT ENTIER" in system and "seulement celles-là" in system for _, _, system in calls)
     assert extraction["candidates"] == 8 and extraction["merged"] == 2 and summary["requirements"] == 6
     merged = [r for r in data["requirements"] if r.get("merged_from")]
     assert len(merged) == 2 and all(r["merged_from"] == 2 for r in merged)
     assert [s["section_id"] for s in merged[0]["sources"]] == ["connexion", "connexion-rappel"]
     assert [r["id"] for r in data["requirements"]] == [f"EX-{n:03d}" for n in range(1, 7)]
-    assert summary["extraction_mode"] == "map_reduce"
+    assert summary["extraction_mode"] == "in_context"
+
+
+def test_the_first_part_is_read_alone_so_the_others_find_the_document_in_cache(monkeypatch):
+    sections = [qa_docs.DocSection(id=f"s{n}", index=n, title=f"Chapitre {n}", text=f"Le système applique la règle {n}. " * 12) for n in range(5)]
+    running, seen = [], []
+
+    def fake(settings, document, outline, group, language, whole, **more):
+        seen.append((group[0].id, len(running), bool(more.get("context"))))
+        running.append(group[0].id)
+        import time
+
+        time.sleep(0.05)
+        running.remove(group[0].id)
+        return [{"statement": f"Règle de {group[0].id}"}], {"inputTokens": 1}
+
+    monkeypatch.setattr(qa, "_extract_group", fake)
+    monkeypatch.setattr(qa.group_sections, "__defaults__", (400,))
+    from test_qa import MemoryStorage
+
+    found, usage, groups, rechecked = qa._map(_settings(), MemoryStorage(), "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français", in_context=True)
+    assert groups == 5 and len(found) == 5 and usage == {"inputTokens": 5} and rechecked == 0
+    assert seen[0] == ("s0", 0, True), "le premier appel part seul et écrit le cache"
+    assert all(context for _, _, context in seen) and max(count for _, count, _ in seen[1:]) >= 1, "les suivants partent en parallèle"
+
+
+def test_a_part_without_any_requirement_is_read_once_more(monkeypatch):
+    long_text = "Ce chapitre décrit le contexte du projet et son organisation. " * 15
+    sections = [
+        qa_docs.DocSection(id="a", index=0, title="Contexte", text=long_text),
+        qa_docs.DocSection(id="c", index=1, title="Règles", text="Le système refuse un montant négatif. " * 25),
+        qa_docs.DocSection(id="b", index=2, title="Note", text="Courte note sans règle."),
+    ]
+    calls = []
+
+    def fake(settings, document, outline, group, language, whole, **more):
+        calls.append((group[0].id, more.get("note", "")))
+        if group[0].id == "a" and more.get("note"):
+            return [{"statement": "Règle retrouvée à la relecture"}], {"inputTokens": 1}
+        return ([{"statement": "Règle"}] if group[0].id == "c" else []), {"inputTokens": 1}
+
+    monkeypatch.setattr(qa, "_extract_group", fake)
+    monkeypatch.setattr(qa.group_sections, "__defaults__", (950,))
+    from test_qa import MemoryStorage
+
+    storage = MemoryStorage()
+    found, usage, groups, rechecked = qa._map(_settings(), storage, "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français")
+    assert groups == 3 and rechecked == 1
+    assert [call for call in calls if call[0] == "a"] == [("a", ""), ("a", qa_extract.RECHECK_NOTE)], "la longue partie vide est relue une fois"
+    assert [call for call in calls if call[0] == "b"] == [("b", "")], "une courte partie vide n'est pas relue"
+    assert [item["statement"] for item in found] == ["Règle retrouvée à la relecture", "Règle"] and usage == {"inputTokens": 4}
+    # Rejouée, la tâche ne redemande rien : les parties lues sont gardées, relecture comprise.
+    calls.clear()
+    again = qa._map(_settings(), storage, "qa/c1", {"id": "d", "filename": "s.md"}, sections, "français")
+    assert calls == [] and again[0] == found
+
+
+def test_a_document_too_long_for_the_context_is_read_with_its_outline_only(campaign, monkeypatch):  # noqa: F811
+    settings, storage, documents, _ = campaign
+    settings = type(settings)(**{**settings.__dict__, "qa_single_pass_max_chars": 200, "qa_context_max_chars": 300})
+    storage.put_text("qa/c1/documents/spec/original.md", LONG_SPEC)
+    real = qa_extract._complete
+    calls = []
+    monkeypatch.setattr(qa_extract, "_complete", lambda *a, **k: (calls.append((a[5], k.get("context"), a[3])), real(*a, **k))[1])
+    summary = qa.extract_requirements(settings, storage, "c1", documents[:1], "français")
+    extracts = [call for call in calls if call[0] == "extraction des exigences"]
+    assert summary["extraction_mode"] == "map_reduce" and extracts
+    assert all(context is None and "Plan du document :" in user for _, context, user in extracts)
+    assert summary["requirements"] == 6
+
+
+def test_the_shared_document_is_sent_as_a_cached_prefix(monkeypatch):
+    import litellm
+
+    from spec_agent import index
+
+    sent = []
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs["messages"])
+        details = types.SimpleNamespace(cached_tokens=900, cache_creation_tokens=0)
+        usage = types.SimpleNamespace(prompt_tokens=1000, completion_tokens=20, prompt_tokens_details=details, cost=None)
+        message = types.SimpleNamespace(content='{"exigences": []}')
+        return types.SimpleNamespace(usage=usage, choices=[types.SimpleNamespace(message=message)])
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    claude = _settings(llm_model="openai/spec-writer", llm_model_label="anthropic/claude-sonnet-5-5", prompt_cache=True, prompt_cache_strategy="")
+    _, counts = index._complete(claude, claude.llm_model, "système", "portion", 100, "extraction", context="document entier")
+    content = sent[-1][1]["content"]
+    assert content == [
+        {"type": "text", "text": "document entier", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "portion"},
+    ]
+    assert counts == {"inputTokens": 1000, "outputTokens": 20, "cacheReadInputTokens": 900}
+    # Autre fournisseur, ou cache coupé : même préfixe, sans marque de cache.
+    other = _settings(llm_model="openai/gpt", llm_model_label="openai/gpt", prompt_cache=True, prompt_cache_strategy="")
+    index._complete(other, other.llm_model, "système", "portion", 100, "extraction", context="document entier")
+    assert sent[-1][1]["content"][0] == {"type": "text", "text": "document entier"}
+    off = _settings(llm_model_label="anthropic/claude-sonnet-5-5", prompt_cache=False)
+    index._complete(off, off.llm_model, "système", "portion", 100, "extraction", context="document entier")
+    assert "cache_control" not in sent[-1][1]["content"][0]
+    # Sans contexte : message simple et décompte inchangés.
+    _, counts = index._complete(claude, claude.llm_model, "système", "portion", 100, "extraction")
+    assert sent[-1][1]["content"] == "portion" and counts == {"inputTokens": 1000, "outputTokens": 20}
 
 
 def test_a_failed_consolidation_keeps_the_requirements_found(campaign, monkeypatch):  # noqa: F811
