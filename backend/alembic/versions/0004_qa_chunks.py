@@ -49,7 +49,9 @@ def upgrade() -> None:
         raise RuntimeError("La table qa_chunks demande PostgreSQL avec l'extension pgvector.")
     installed = bind.exec_driver_sql("SELECT 1 FROM pg_extension WHERE extname = 'vector'").first()
     if not installed:
-        available = bind.exec_driver_sql("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'").first()
+        available = bind.exec_driver_sql(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'"
+        ).first()
         if not available:
             raise RuntimeError(
                 "L'extension pgvector n'est pas installée sur ce serveur PostgreSQL. "

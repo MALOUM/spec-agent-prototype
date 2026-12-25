@@ -14,6 +14,7 @@ import { PushDialog } from "../components/PushDialog";
 import { RefineDialog } from "../components/RefineDialog";
 import { RequirementsPanel } from "../components/RequirementsPanel";
 import { TestsPanel } from "../components/TestsPanel";
+import { extractionLabel } from "../labels";
 import { qaPath } from "../paths";
 import type { CampaignDetail } from "../types";
 
@@ -22,15 +23,27 @@ type Tab = "requirements" | "tests" | "activity" | "documents";
 const NO_SECTIONS: { id: string; title: string }[] = [];
 
 function DocumentsTab({ campaign }: { campaign: CampaignDetail }) {
+  const readers = campaign.summary?.readers ?? {};
+  const scanned = campaign.summary?.ocr_documents ?? [];
+  const passages = campaign.summary?.passages ?? 0;
   return (
     <div className="space-y-6">
       <Card className="overflow-hidden">
-        <CardHeader title="Documents" description="La spécification et les documents de contexte de cette campagne." />
+        <CardHeader
+          title="Documents"
+          description={
+            passages
+              ? `La spécification et les documents de contexte de cette campagne · ${formatNumber(passages)} passages enregistrés pour la recherche.`
+              : "La spécification et les documents de contexte de cette campagne."
+          }
+        />
         <ul className="divide-y divide-line">
           {campaign.documents.map((document) => (
             <li key={document.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-sm">
               <span className="min-w-0 truncate font-medium">{document.filename}</span>
-              <span className="flex items-center gap-2 text-muted">
+              <span className="flex flex-wrap items-center gap-2 text-muted">
+                {readers[document.filename] === "docling" && <Badge tone="neutral">Lu par Docling</Badge>}
+                {scanned.includes(document.filename) && <Badge tone="warn">Pages numérisées (OCR)</Badge>}
                 {formatBytes(document.size)} · {formatDateTime(document.added_at)}
                 <Badge tone={document.role === "spec" ? "accent" : "info"}>{document.role === "spec" ? "Spécification" : "Contexte"}</Badge>
               </span>
@@ -237,7 +250,14 @@ function CampaignView({ campaignId }: { campaignId: string }) {
           <Stat
             label="Exigences"
             value={formatNumber(summary.requirements ?? requirements.data?.length ?? 0)}
-            hint={summary.not_testable ? `dont ${summary.not_testable} non testable${summary.not_testable > 1 ? "s" : ""} en l'état` : "relevées dans la spécification"}
+            hint={
+              [
+                summary.not_testable ? `dont ${summary.not_testable} non testable${summary.not_testable > 1 ? "s" : ""} en l'état` : "",
+                extractionLabel(summary) ? `spécification ${extractionLabel(summary)}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ") || "relevées dans la spécification"
+            }
           />
           <Stat
             label="Affinées"

@@ -108,7 +108,8 @@ async def new_campaign(client: Client, fakes: Fakes, *, context: bool = False, d
             },
         )
         fakes.store.put_json_now(
-            f"qa/{campaign['id']}/index/chunks.json", {"mode": "hybride", "chunks": [{}, {}]}
+            f"qa/{campaign['id']}/ingest.json",
+            {"mode": "hybride", "chunks": 2, "readers": {"spec.md": "simple"}, "ocr_documents": []},
         )
         fakes.engine.finish(fakes.engine.started[-1]["id"])
     return campaign
@@ -158,6 +159,12 @@ async def test_requirements_carry_the_state_of_their_tests(client: Client, fakes
         "model": "m",
         "search_mode": "hybride",
         "passages": 2,
+        "extraction_mode": "",
+        "extraction_groups": 0,
+        "merged": 0,
+        "extraction_fallback": "",
+        "readers": {"spec.md": "simple"},
+        "ocr_documents": [],
     }
     listed = (await client.get(f"{API}/campaigns/{campaign['id']}/requirements")).json()
     assert [r["id"] for r in listed] == ["EX-001", "EX-002", "EX-003"]
@@ -542,3 +549,55 @@ def test_feature_file_names_keep_the_letters_under_their_accents() -> None:
     )
     assert feature_filename("EX-010", "Où ça ? Début & fin") == "EX-010-ou-ca-debut-fin.feature"
     assert feature_filename("EX-011", "???") == "EX-011.feature"
+
+
+async def test_summary_tells_how_the_specification_was_read(client: Client, fakes: Fakes) -> None:
+    campaign = await new_campaign(client, fakes, done=False)
+    prefix = f"qa/{campaign['id']}"
+    merged = requirement(1) | {"sources": [{"section_id": "a"}, {"section_id": "b"}], "merged_from": 2}
+    fakes.store.put_json_now(
+        f"{prefix}/requirements.json",
+        {
+            "model": "m",
+            "extraction": {"mode": "map_reduce", "groups": 7, "candidates": 3, "merged": 1, "fallback": ""},
+            "requirements": [merged, requirement(2)],
+        },
+    )
+    fakes.store.put_json_now(
+        f"{prefix}/ingest.json",
+        {"mode": "lexicale", "chunks": 41, "readers": {"spec.md": "docling"}, "ocr_documents": ["spec.md"]},
+    )
+    fakes.engine.finish(fakes.engine.started[-1]["id"])
+    summary = (await client.get(f"{API}/campaigns/{campaign['id']}")).json()["summary"]
+    assert (
+        summary["extraction_mode"] == "map_reduce"
+        and summary["extraction_groups"] == 7
+        and summary["merged"] == 1
+    )
+    assert summary["passages"] == 41 and summary["search_mode"] == "lexicale"
+    assert summary["readers"] == {"spec.md": "docling"} and summary["ocr_documents"] == ["spec.md"]
+    listed = (await client.get(f"{API}/campaigns/{campaign['id']}/requirements")).json()
+    assert listed[0]["merged_from"] == 2 and [s["section_id"] for s in listed[0]["sources"]] == ["a", "b"]
+
+
+async def test_campaign_from_before_pgvector_still_shows_its_search_mode(
+    client: Client, fakes: Fakes
+) -> None:
+    campaign = await new_campaign(client, fakes, done=False)
+    prefix = f"qa/{campaign['id']}"
+    fakes.store.put_json_now(f"{prefix}/requirements.json", {"model": "m", "requirements": [requirement(1)]})
+    fakes.store.put_json_now(f"{prefix}/index/chunks.json", {"mode": "hybride", "chunks": [{}, {}, {}]})
+    fakes.engine.finish(fakes.engine.started[-1]["id"])
+    summary = (await client.get(f"{API}/campaigns/{campaign['id']}")).json()["summary"]
+    assert (
+        summary["search_mode"] == "hybride" and summary["passages"] == 3 and summary["extraction_mode"] == ""
+    )
+
+
+async def test_slides_and_web_pages_are_accepted_other_formats_refused(client: Client, fakes: Fakes) -> None:
+    for name in ("diapos.pptx", "page.html", "page.HTM"):
+        assert (await upload(client, name, b"contenu"))["filename"] == name
+    refused = await client.put(
+        f"{API}/uploads/document", params={"filename": "tableur.xlsx"}, content=b"contenu"
+    )
+    assert refused.status_code == 422 and "PowerPoint" in refused.json()["error"]["message"]

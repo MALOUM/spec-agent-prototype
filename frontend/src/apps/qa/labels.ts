@@ -31,7 +31,18 @@ export const KIND_LABELS: Record<string, string> = {
 /** Nombre d'exigences qu'une génération accepte (`MAX_REQUIREMENTS_PER_GENERATION` côté API). */
 export const MAX_SELECTION = 5;
 
-export const DOCUMENT_TYPES = [".md", ".markdown", ".txt", ".docx", ".pdf"];
+export const DOCUMENT_TYPES = [".md", ".markdown", ".txt", ".docx", ".pdf", ".pptx", ".html", ".htm"];
+export const DOCUMENT_TYPES_LABEL = "Markdown, texte, Word (.docx), PDF, PowerPoint (.pptx) ou HTML";
+
+/** Comment la spécification a été lue, d'après le résumé de la campagne. */
+export function extractionLabel(summary: { extraction_mode?: string; extraction_groups?: number; merged?: number }): string {
+  if (summary.extraction_mode === "single_pass") return "lue en un seul passage";
+  if (summary.extraction_mode === "map_reduce") {
+    const parts = summary.extraction_groups ? `lue en ${summary.extraction_groups} parties` : "lue par parties";
+    return summary.merged ? `${parts}, ${summary.merged} doublon${summary.merged > 1 ? "s" : ""} réuni${summary.merged > 1 ? "s" : ""}` : parts;
+  }
+  return "";
+}
 export const MAX_DOCUMENT_MB = 25;
 export const MAX_CONTEXT_DOCUMENTS = 12;
 

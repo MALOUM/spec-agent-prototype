@@ -13,20 +13,22 @@
 | `path` | `text` | Chemin de titres (« Portail > Connexion ») |
 | `position` | `integer` | Ordre dans le document (voisins) |
 | `text` | `text` | Texte du passage |
-| `digest` | `char(20)` | Empreinte du texte : un passage inchangé n'est pas recalculé |
+| `digest` | `char(40)` | Empreinte du texte : un passage inchangé n'est pas recalculé |
+| `search_text` | `text` | Mots normalisés du passage (sans accents ni mots vides), écrits par le worker |
 | `embedding` | `vector`, nul sans modèle d'embeddings | Dimension libre |
 | `embedding_model` | `varchar(120)` | Un changement de modèle fait recalculer les vecteurs |
-| `tsv` | `tsvector`, colonne générée sur `path` et `text` | Recherche par mots |
+| `tsv` | `tsvector`, colonne générée sur `search_text` | Recherche par mots |
 
-Index : `(campaign_id, doc_id, position)` unique ; GIN sur `tsv`. Pas d'index vectoriel (voir `research.md`, point 3).
+Index : `(campaign_id, doc_id, position)` unique ; GIN sur `tsv`. La table n'a pas de modèle SQLAlchemy dans l'API (ses tests tournent sur SQLite) : elle est décrite par la migration seule. Pas d'index vectoriel (voir `research.md`, point 3).
 
 Règles : toute requête filtre sur `campaign_id` ; les passages d'un document sont remplacés en une transaction quand son texte change ; le worker est le seul à écrire, l'API ne fait que supprimer (cascade).
 
 ## Fichiers S3 d'une campagne
 
 - Inchangés : `documents/<doc>/text.md`, `documents/<doc>/sections.json`, `requirements.json`, `tests/<EX>.json`, `extract/…`.
-- Ajouté dans `documents/<doc>/meta.json` : `reader` (`docling` ou `simple`), `ocr` (booléen), `pages`, `tables`.
-- Supprimés : `index/chunks.json`, `index/embeddings.npy`.
+- Ajouté dans `documents/<doc>/meta.json` : `reader` (`docling` ou `simple`), `ocr` (booléen), `pages`, `tables`, `fallback`.
+- Ajouté : `ingest.json` (mode de recherche, nombre de passages, lecteur de chaque document, documents lus par OCR), lu par l'API qui ne lit pas la table des passages.
+- Plus écrits : `index/chunks.json`, `index/embeddings.npy` (encore lus par l'API pour le résumé des anciennes campagnes).
 
 ## Exigence (`requirements.json`)
 
@@ -39,7 +41,7 @@ En tête du fichier : `extraction` = `{ "mode": "single_pass" | "map_reduce", "c
 
 ## Résumé de la campagne (`summary`, lu par l'écran)
 
-Ajoutés : `extraction_mode`, `chunks` (nombre de passages en base), `ocr_documents` (noms des documents lus par OCR), `readers` (par document). `search_mode` et `passages` gardent leur sens.
+Ajoutés : `extraction_mode`, `extraction_groups`, `merged`, `extraction_fallback`, `ocr_documents` (noms des documents lus par OCR), `readers` (par document). `search_mode` garde son sens ; `passages` compte les passages en base.
 
 ## Réglages (worker)
 

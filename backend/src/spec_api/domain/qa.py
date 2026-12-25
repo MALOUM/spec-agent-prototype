@@ -13,7 +13,7 @@ from typing import Any
 from .errors import InvalidInputError
 from .runs import RunStatus
 
-DOCUMENT_EXTENSIONS = (".md", ".markdown", ".txt", ".docx", ".pdf")
+DOCUMENT_EXTENSIONS = (".md", ".markdown", ".txt", ".docx", ".pdf", ".pptx", ".html", ".htm")
 MAX_CONTEXT_DOCUMENTS = 12
 # « L'utilisateur sélectionne une ou deux exigences » : la limite laisse un peu de marge.
 MAX_REQUIREMENTS_PER_GENERATION = 5
@@ -132,7 +132,8 @@ def check_document_filename(filename: str) -> str:
     value = filename.strip()
     if not value.lower().endswith(DOCUMENT_EXTENSIONS):
         raise InvalidInputError(
-            "Format non pris en charge. Formats lus : Markdown (.md), texte (.txt), Word (.docx), PDF."
+            "Format non pris en charge. Formats lus : Markdown (.md), texte (.txt), Word (.docx), PDF, "
+            "PowerPoint (.pptx), HTML."
         )
     return value[:200]
 

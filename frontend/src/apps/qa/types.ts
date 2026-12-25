@@ -26,7 +26,18 @@ export interface CampaignSummary {
   by_type?: Record<string, number>;
   model?: string;
   search_mode?: string;
+  /** Passages des documents enregistrés en base (pgvector). */
   passages?: number;
+  /** "single_pass" : spécification lue en un appel ; "map_reduce" : lue par parties puis consolidée. */
+  extraction_mode?: string;
+  extraction_groups?: number;
+  /** Exigences relevées deux fois et réunies par la consolidation. */
+  merged?: number;
+  extraction_fallback?: string;
+  /** Lecteur de chaque document : "docling" ou "simple". */
+  readers?: Record<string, string>;
+  /** Documents dont des pages ont été lues par reconnaissance de caractères. */
+  ocr_documents?: string[];
 }
 
 export interface XrayIssue {
@@ -121,6 +132,9 @@ export interface Requirement {
   note: string;
   refined: boolean;
   source: RequirementSource;
+  /** Toutes les sources d'une exigence relevée à plusieurs endroits de la spécification. */
+  sources?: RequirementSource[];
+  merged_from?: number;
   refinement?: Refinement;
   tests: { scenarios: number; coverage: Coverage | null; generated_at: string | null } | null;
 }

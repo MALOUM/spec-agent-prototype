@@ -249,16 +249,22 @@ class QaUseCases:
             kind = str(requirement.get("type") or "fonctionnelle")
             by_type[kind] = by_type.get(kind, 0) + 1
         # Écrit par le worker à chaque ingestion ; `index/chunks.json` : campagnes d'avant pgvector.
-        ingest = await self._safe_json(f"{campaign.prefix}/ingest.json")
-        if not isinstance(ingest, dict):
+        ingest: dict[str, Any] = {}
+        stored = await self._safe_json(f"{campaign.prefix}/ingest.json")
+        if isinstance(stored, dict):
+            ingest = stored
+        else:
             legacy = await self._safe_json(f"{campaign.prefix}/index/chunks.json")
-            ingest = (
-                {"mode": legacy.get("mode"), "chunks": len(legacy.get("chunks") or [])} if isinstance(legacy, dict) else {}
-            )
-        extraction = data.get("extraction") if isinstance(data.get("extraction"), dict) else {}
-        readers = ingest.get("readers") if isinstance(ingest.get("readers"), dict) else {}
-        ocr = ingest.get("ocr_documents") if isinstance(ingest.get("ocr_documents"), list) else []
-        chunks = ingest.get("chunks")
+            if isinstance(legacy, dict):
+                ingest = {"mode": legacy.get("mode"), "chunks": len(legacy.get("chunks") or [])}
+        found = data.get("extraction")
+        extraction: dict[str, Any] = found if isinstance(found, dict) else {}
+        readers = ingest.get("readers")
+        scanned = ingest.get("ocr_documents")
+
+        def count(value: object) -> int:
+            return value if isinstance(value, int) else 0
+
         return {
             "requirements": len(requirements),
             "refined": sum(1 for r in requirements if r.get("refined")),
@@ -266,13 +272,13 @@ class QaUseCases:
             "by_type": by_type,
             "model": str(data.get("model") or ""),
             "search_mode": str(ingest.get("mode") or ""),
-            "passages": chunks if isinstance(chunks, int) else 0,
+            "passages": count(ingest.get("chunks")),
             "extraction_mode": str(extraction.get("mode") or ""),
-            "extraction_groups": extraction.get("groups") if isinstance(extraction.get("groups"), int) else 0,
-            "merged": extraction.get("merged") if isinstance(extraction.get("merged"), int) else 0,
+            "extraction_groups": count(extraction.get("groups")),
+            "merged": count(extraction.get("merged")),
             "extraction_fallback": str(extraction.get("fallback") or ""),
-            "readers": {str(name): str(reader) for name, reader in readers.items()},
-            "ocr_documents": [str(name) for name in ocr],
+            "readers": {str(k): str(v) for k, v in readers.items()} if isinstance(readers, dict) else {},
+            "ocr_documents": [str(name) for name in scanned] if isinstance(scanned, list) else [],
         }
 
     async def _refresh_operations(self, campaign: Campaign) -> list[Operation]:

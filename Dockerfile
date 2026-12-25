@@ -17,6 +17,19 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install .
 
+# Agent QA : Docling lit les PDF, Word, PowerPoint et HTML avec leur structure et leurs tableaux,
+# RapidOCR lit les pages numérisées. Torch est pris en version CPU (pas de GPU dans la pile) et
+# les modèles sont téléchargés ici : le worker n'a rien à télécharger à l'exécution.
+# `--build-arg WITH_DOCLING=false` donne une image légère, qui lit les documents plus simplement.
+ARG WITH_DOCLING=true
+ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4
+RUN if [ "$WITH_DOCLING" = "true" ]; then \
+      pip install --extra-index-url https://download.pytorch.org/whl/cpu ".[docling]" \
+      && HF_HUB_OFFLINE=0 docling-tools models download -o "$DOCLING_ARTIFACTS_PATH" \
+           layout tableformer rapidocr --rapidocr-backend-lang onnxruntime:latin \
+      && chmod -R a+rX "$DOCLING_ARTIFACTS_PATH" ; \
+    fi
+
 COPY templates ./templates
 COPY repomix.config.json ./
 

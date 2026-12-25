@@ -8,6 +8,7 @@ Ne dépend que de httpx. Avec le profil `mock`, aucune clé de modèle n'est né
 from __future__ import annotations
 
 import io
+import os
 import sys
 import time
 import zipfile
@@ -49,6 +50,81 @@ Le plafond de virement des comptes professionnels est de 10 000 euros par jour.
 """
 
 
+def make_pdf(title: str, paragraphs: list[str], table: list[list[str]]) -> bytes:
+    """Petit PDF d'une page, écrit à la main : un titre, des paragraphes, un tableau aux traits tracés."""
+
+    def text(x: int, y: int, size: int, value: str) -> str:
+        escaped = value.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return f"BT /F1 {size} Tf {x} {y} Td ({escaped}) Tj ET"
+
+    lines, y = [text(56, 780, 18, title)], 748
+    for paragraph in paragraphs:
+        lines.append(text(56, y, 11, paragraph))
+        y -= 18
+    y -= 10
+    widths = [110, 370]
+    top = y + 14
+    for row in table:
+        x = 56
+        for width, cell in zip(widths, row):
+            lines.append(text(x + 4, y, 10, cell))
+            x += width
+        y -= 20
+    bottom = y + 14
+    for n in range(len(table) + 1):
+        lines.append(f"56 {top - 20 * n} m {56 + sum(widths)} {top - 20 * n} l S")
+    for x in (56, 56 + widths[0], 56 + sum(widths)):
+        lines.append(f"{x} {top} m {x} {bottom} l S")
+    stream = "\n".join(lines).encode("cp1252")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
+
+
+QA_PDF = make_pdf(
+    "Règles de virement",
+    [
+        "Le système applique les règles de virement du tableau ci-dessous à chaque demande.",
+        "Une demande qui ne respecte pas une règle est refusée avec le message de la règle.",
+    ],
+    [
+        ["Champ", "Règle"],
+        ["IBAN", "Le système refuse un IBAN de moins de 14 caractères."],
+        ["Montant", "Le système refuse un montant supérieur à 3 000 euros par jour."],
+        ["Libellé", "Le système limite le libellé à 140 caractères."],
+    ],
+)
+
+
+def long_spec() -> str:
+    """Spécification plus longue que le seuil du passage unique, avec un chapitre répété à la fin."""
+    chapters = ["Connexion", "Virements", "Bénéficiaires", "Relevés", "Alertes", "Profil", "Messagerie", "Cartes"]
+    parts = ["# Portail client, version longue", ""]
+    for chapter in chapters:
+        parts += [f"## {chapter}", ""]
+        parts += [
+            f"Règle {n} du chapitre {chapter} : le système contrôle la valeur saisie, refuse la demande si elle "
+            f"dépasse le seuil numéro {n} et affiche le message prévu pour ce cas à l'utilisateur concerné.\n"
+            for n in range(1, 16)
+        ]
+    parts += ["## Connexion (rappel)", "", "Rappel : le système bloque le compte pendant 15 minutes après 5 échecs de connexion.", ""]
+    return "\n".join(parts)
+
+
 def agent_qa(call) -> None:
     """Agent QA : exigences extraites puis affinées, cas de test de deux exigences, export, envoi Xray."""
 
@@ -81,6 +157,8 @@ def agent_qa(call) -> None:
     assert requirements and refined, "aucune exigence extraite ou affinée"
     if detail["summary"].get("search_mode") != "hybride":
         sys.exit(f"ÉCHEC : recherche {detail['summary'].get('search_mode')} au lieu de hybride (embeddings injoignables ?)")
+    assert detail["summary"].get("extraction_mode") == "single_pass", "un document court doit être lu en un seul passage"
+    assert detail["summary"].get("passages", 0) > 0, "aucun passage enregistré en base"
 
     chosen = [r["id"] for r in requirements[:2]]
     call("POST", f"/qa/campaigns/{campaign['id']}/generate", 202, json={"requirement_ids": chosen, "instructions": ""})
@@ -101,6 +179,33 @@ def agent_qa(call) -> None:
 
     archive = zipfile.ZipFile(io.BytesIO(call("GET", f"/qa/campaigns/{campaign['id']}/export").content))
     assert len(archive.namelist()) == 2 and any("Relu, " in archive.read(n).decode() for n in archive.namelist())
+
+    # Spécification longue : lue par parties, puis les exigences relevées deux fois sont réunies.
+    spec = long_spec()
+    long = call("POST", "/qa/campaigns", 201, json={"name": "Parcours QA long", "spec": upload("portail-long.md", spec), "context": []}).json()
+    summary = wait(long["id"], "extraction sur une spécification longue")["summary"]
+    assert summary.get("extraction_mode") == "map_reduce" and summary.get("extraction_groups", 0) >= 2, summary
+    merged = [r for r in call("GET", f"/qa/campaigns/{long['id']}/requirements").json() if len(r.get("sources") or []) > 1]
+    assert summary.get("merged", 0) >= 1 and merged, f"aucune exigence répétée n'a été réunie : {summary}"
+    assert {s["section_title"] for s in merged[0]["sources"]} == {"Connexion", "Connexion (rappel)"}, merged[0]["sources"]
+    print(
+        f"agent QA : {len(spec)} caractères lus en {summary['extraction_groups']} parties, "
+        f"{summary['merged']} doublon(s) réuni(s), {summary['requirements']} exigences"
+    )
+
+    # PDF avec un tableau : lu par Docling (image Docker par défaut), sinon par la lecture simple.
+    upload_pdf = call("PUT", "/qa/uploads/document", 201, params={"filename": "regles.pdf"}, content=QA_PDF).json()
+    pdf = call("POST", "/qa/campaigns", 201, json={"name": "Parcours QA PDF", "spec": upload_pdf, "context": []}).json()
+    summary = wait(pdf["id"], "extraction sur un PDF")["summary"]
+    reader = (summary.get("readers") or {}).get("regles.pdf")
+    quotes = " ".join(r["source"]["quote"] for r in call("GET", f"/qa/campaigns/{pdf['id']}/requirements").json())
+    print(f"agent QA : PDF lu par {reader}, {summary['requirements']} exigences, {summary['passages']} passages")
+    assert summary["requirements"] > 0 and summary["passages"] > 0 and quotes.strip(), "PDF non lu"
+    if os.environ.get("EXPECT_DOCLING", "1") != "0" and reader != "docling":
+        sys.exit(f"ÉCHEC : PDF lu par « {reader} » au lieu de Docling (image construite sans Docling ? EXPECT_DOCLING=0 pour l'accepter)")
+    call("DELETE", f"/qa/campaigns/{pdf['id']}", 204)
+    call("GET", f"/qa/campaigns/{pdf['id']}", 404)
+    Path(os.environ.get("QA_DELETED_FILE", "/tmp/qa-deleted-campaign")).write_text(pdf["id"])  # noqa: S108 - lu par la CI
 
     xray = call("GET", "/qa/xray").json()
     if not xray["configured"]:
