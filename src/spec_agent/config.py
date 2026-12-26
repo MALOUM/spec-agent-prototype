@@ -55,6 +55,43 @@ class Settings:
     review_reasoning_coherence: str = "low"
     # Agent QA : modèle d'embeddings de la recherche dans les documents (vide : recherche lexicale seule).
     embedding_model: str = ""
+    # Agent QA : base PostgreSQL (extension pgvector) où sont rangés les passages des documents.
+    qa_database_url: str = ""
+    # Jusqu'à cette taille (caractères), la spécification est lue en un seul appel ; au-delà,
+    # elle est lue par parties puis les exigences relevées sont consolidées. C'est la longueur de
+    # la réponse qui limite un appel unique, pas celle du document : une réponse coupée fait
+    # basculer sur la lecture par parties.
+    qa_single_pass_max_chars: int = 40_000
+    # Au-delà du seuil et jusqu'à cette taille, chaque partie est lue avec le document entier sous
+    # les yeux du modèle (mis en cache de prompt). Plus long : lecture par parties, avec le plan seul.
+    # Bien en deçà de la fenêtre du modèle : la qualité de lecture baisse avant que le contexte soit plein.
+    qa_context_max_chars: int = 250_000
+    # Nombre de lectures indépendantes de chaque partie. Une seconde lecture retrouve des exigences
+    # que la première a manquées : seules celles dont l'extrait cité porte sur un autre endroit
+    # du texte sont ajoutées. 1 : une seule lecture.
+    qa_extract_passes: int = 2
+    # À l'ingestion, le modèle écrit pour chaque passage une phrase qui le situe dans son
+    # document ; elle est indexée avec lui (mots et vecteur).
+    qa_chunk_context: bool = True
+    # Lecteur des PDF : "model" (transcription par le modèle de lecture, par lots de pages),
+    # "docling" (modèles locaux de Docling, image construite avec `WITH_DOCLING=true`) ou
+    # "simple" (texte seul, sans structure ni tableaux).
+    qa_pdf_reader: str = "model"
+    # Modèle qui transcrit les PDF. Il doit accepter les PDF en entrée (Claude, Gemini) ; derrière
+    # OpenRouter, les autres modèles reçoivent le texte extrait par OpenRouter.
+    llm_model_reader: str = ""
+    llm_model_reader_label: str = ""
+    # Pages confiées à un appel. C'est la longueur de la transcription qui limite un lot : une
+    # réponse coupée le fait recouper en deux.
+    qa_pdf_batch_pages: int = 10
+    # Structure des documents par Docling : lecture des Word, PowerPoint et HTML, et découpage en
+    # passages de tous les documents. Aucun modèle n'est chargé pour cela.
+    qa_docling: bool = True
+    # Reconnaissance de caractères sur les pages sans couche de texte (lecteur "docling" seulement :
+    # le modèle de lecture voit les pages numérisées en image).
+    qa_ocr: bool = True
+    qa_ocr_languages: tuple[str, ...] = ("fr", "en")
+    qa_max_pages: int = 300
 
     def label_of(self, model: str) -> str:
         """Vrai modèle derrière un alias du proxy, pour les traces."""
@@ -64,7 +101,16 @@ class Settings:
             return self.llm_model_review_label
         if model == self.llm_model_index and self.llm_model_index_label:
             return self.llm_model_index_label
+        if model == self.llm_model_reader and self.llm_model_reader_label:
+            return self.llm_model_reader_label
         return model
+
+
+def _pdf_reader(value: str) -> str:
+    value = value.lower()
+    if value not in ("model", "docling", "simple"):
+        raise ValueError(f"QA_PDF_READER={value!r} : valeurs possibles « model », « docling », « simple ».")
+    return value
 
 
 def load_settings() -> Settings:
@@ -102,6 +148,19 @@ def load_settings() -> Settings:
         review_reasoning_citations=_env("REVIEW_REASONING_CITATIONS", "low").lower(),
         review_reasoning_coherence=_env("REVIEW_REASONING_COHERENCE", "low").lower(),
         embedding_model=_env("EMBEDDING_MODEL"),
+        qa_database_url=_env("QA_DATABASE_URL"),
+        qa_single_pass_max_chars=int(_env("QA_SINGLE_PASS_MAX_CHARS", "40000")),
+        qa_context_max_chars=int(_env("QA_CONTEXT_MAX_CHARS", "250000")),
+        qa_extract_passes=max(1, min(int(_env("QA_EXTRACT_PASSES", "2")), 4)),
+        qa_chunk_context=_env("QA_CHUNK_CONTEXT", "true").lower() not in ("0", "false", "no"),
+        qa_pdf_reader=_pdf_reader(_env("QA_PDF_READER", "model")),
+        llm_model_reader=_env("LLM_MODEL_READER") or model,
+        llm_model_reader_label=_env("LLM_MODEL_READER_LABEL"),
+        qa_pdf_batch_pages=max(1, min(int(_env("QA_PDF_BATCH_PAGES", "10")), 50)),
+        qa_docling=_env("QA_DOCLING", "true").lower() not in ("0", "false", "no"),
+        qa_ocr=_env("QA_OCR", "true").lower() not in ("0", "false", "no"),
+        qa_ocr_languages=tuple(code.strip().lower() for code in _env("QA_OCR_LANGUAGES", "fr,en").split(",") if code.strip()),
+        qa_max_pages=int(_env("QA_MAX_PAGES", "300")),
     )
 
 

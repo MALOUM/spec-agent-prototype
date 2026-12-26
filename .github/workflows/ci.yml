@@ -20,6 +20,23 @@ jobs:
     name: Worker (tests)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Agent QA : les passages des documents sont testés sur un vrai PostgreSQL avec pgvector.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: specagent
+          POSTGRES_PASSWORD: specagent
+          POSTGRES_DB: specagent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U specagent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      QA_TEST_DATABASE_URL: postgresql://specagent:specagent@localhost:5432/specagent
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,8 +54,10 @@ jobs:
           if [ -f tools/mermaid-check/package.json ]; then
             npm --prefix tools/mermaid-check install --no-audit --no-fund
           fi
+      - name: Extension pgvector
+        run: PGPASSWORD=specagent psql -h localhost -U specagent -d specagent -c "CREATE EXTENSION IF NOT EXISTS vector"
       - name: Tests
-        run: pytest -q
+        run: pytest -q -rs
 
   api:
     name: API (lint, types, tests)
@@ -132,6 +151,17 @@ jobs:
         run: |
           pip install httpx
           python scripts/smoke.py http://localhost:8080 "$ADMIN_EMAIL" "$ADMIN_PASSWORD"
+      - name: Passages de l'Agent QA dans pgvector
+        run: |
+          query() { docker compose --profile mock exec -T postgres psql -U specagent -d specagent -tAc "$1"; }
+          total=$(query "SELECT count(*) FROM qa_chunks")
+          vectors=$(query "SELECT count(embedding) FROM qa_chunks")
+          deleted=$(query "SELECT count(*) FROM qa_chunks WHERE campaign_id = '$(cat /tmp/qa-deleted-campaign)'")
+          situated=$(query "SELECT count(*) FROM qa_chunks WHERE context <> ''")
+          echo "passages : $total, avec vecteur : $vectors, avec phrase de contexte : $situated, restants de la campagne supprimée : $deleted"
+          [ "$total" -gt 0 ] && [ "$vectors" = "$total" ] && [ "$situated" -gt 0 ] && [ "$deleted" = "0" ]
+          echo "Taille de l'image du worker :"
+          docker image ls spec-agent:local --format '{{.Size}}'
       - name: Journaux en cas d'échec
         if: failure()
         run: |

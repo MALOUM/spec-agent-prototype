@@ -6,36 +6,40 @@ interrogés en quatre temps :
 1. **reformulation** : l'exigence est traduite en plusieurs requêtes (règles, limites, erreurs,
    données) par un modèle bon marché, car une seule formulation manque les passages qui
    emploient d'autres mots ;
-2. **recherche hybride** : chaque requête interroge un index lexical (BM25, bon sur les termes
-   exacts, les codes, les noms de champs) et un index vectoriel (embeddings, bon sur le sens) ;
+2. **recherche hybride**, faite par la base (`qa_store`, PostgreSQL et pgvector) : chaque requête
+   est cherchée par les mots (plein texte, bon sur les termes exacts, les codes, les noms de
+   champs) et par le sens (distance entre vecteurs d'embeddings) ;
 3. **fusion** des classements par rang réciproque (RRF), sans avoir à comparer des scores
    d'échelles différentes ;
 4. **reclassement** des meilleurs candidats par un modèle, qui juge leur utilité réelle pour
    l'exigence, puis **élargissement** aux passages voisins de la même section.
 
-L'index tient en mémoire (quelques milliers de passages au plus par campagne) et se range sur
-S3 avec la campagne : pas de base vectorielle à exploiter. Sans modèle d'embeddings configuré,
-ou s'il ne répond pas, la recherche reste lexicale et le dit.
+Avant d'être indexé, chaque passage reçoit une **phrase de contexte** écrite par le modèle, qui a
+le document entier sous les yeux (`contextualize`) : « ce délai » ou « le cas précédent »
+deviennent trouvables. La phrase compte dans les mots et dans le vecteur du passage, pas dans le
+texte montré ensuite au modèle.
+
+Les passages sont rangés dans la table `qa_chunks`, cloisonnés par campagne. Sans modèle
+d'embeddings configuré, ou s'il ne répond pas, la recherche reste lexicale et le dit.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import logging
-import math
 import re
 import unicodedata
-from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Sequence
 
 import numpy as np
 
-from . import prompts, tracing
+from . import prompts, runctx, tracing
 from .config import Settings
 from .index import _complete, add_usage, parse_json
-from .qa_docs import Chunk
-from .storage import Storage
+from .qa_docs import Chunk, DocSection, document_context
+from .qa_store import ChunkStore, StoreError
 from .tracing import observe
 
 log = logging.getLogger(__name__)
@@ -46,6 +50,10 @@ PER_QUERY = 12
 CANDIDATES = 16
 MAX_QUERIES = 4
 PASSAGE_PREVIEW_CHARS = 700
+# Phrases de contexte : passages confiés à un appel, appels menés de front, longueur gardée.
+CONTEXT_BATCH = 8
+CONTEXT_WORKERS = 4
+CONTEXT_CHARS = 300
 
 _TOKEN = re.compile(r"[a-z0-9_]+")
 _STOPWORDS = frozenset(
@@ -61,46 +69,7 @@ def tokenize(text: str) -> list[str]:
     return [token for token in _TOKEN.findall(norm) if token not in _STOPWORDS and len(token) > 1]
 
 
-# -- index lexical ------------------------------------------------------------------
-
-
-class BM25:
-    """BM25 Okapi sur les passages (k1 = 1,5 ; b = 0,75)."""
-
-    def __init__(self, documents: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
-        self._k1, self._b = k1, b
-        self._lengths = [len(tokens) for tokens in documents]
-        self._average = (sum(self._lengths) / len(documents)) if documents else 0.0
-        self._frequencies = [Counter(tokens) for tokens in documents]
-        document_frequency: Counter[str] = Counter()
-        for frequencies in self._frequencies:
-            document_frequency.update(frequencies.keys())
-        total = len(documents)
-        self._idf = {
-            term: math.log(1 + (total - count + 0.5) / (count + 0.5)) for term, count in document_frequency.items()
-        }
-
-    def scores(self, query: list[str]) -> list[float]:
-        scores = [0.0] * len(self._frequencies)
-        for term in set(query):
-            idf = self._idf.get(term)
-            if idf is None:
-                continue
-            for position, frequencies in enumerate(self._frequencies):
-                count = frequencies.get(term)
-                if count:
-                    norm = 1 - self._b + self._b * self._lengths[position] / (self._average or 1.0)
-                    scores[position] += idf * count * (self._k1 + 1) / (count + self._k1 * norm)
-        return scores
-
-
-def _top(scores: list[float], limit: int, allowed: set[int] | None = None) -> list[int]:
-    ranked = sorted(
-        (i for i, score in enumerate(scores) if score > 0 and (allowed is None or i in allowed)),
-        key=lambda i: scores[i],
-        reverse=True,
-    )
-    return ranked[:limit]
+# -- fusion des classements ---------------------------------------------------------
 
 
 def rrf(rankings: list[list[int]], k: int = RRF_K) -> list[tuple[int, float]]:
@@ -161,30 +130,31 @@ class Passage:
 
 @dataclass
 class RagIndex:
+    """Passages d'une campagne : leur texte est en mémoire, la recherche se fait dans la base."""
+
+    campaign_id: str
     chunks: list[Chunk]
-    embeddings: np.ndarray | None = None
+    store: ChunkStore
+    # Renseigné quand tous les passages ont un vecteur de ce modèle : la recherche est alors hybride.
     embedding_model: str = ""
     # Pourquoi la recherche est restée lexicale, quand un modèle d'embeddings était attendu.
     embedding_error: str = ""
-    _bm25: BM25 | None = field(default=None, repr=False)
+    # Jetons dépensés pour préparer l'index (phrases de contexte), à ajouter au compte de la tâche.
+    usage: dict = field(default_factory=dict)
+    _where: dict[str, int] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        self._where = {chunk.id: position for position, chunk in enumerate(self.chunks)}
 
     @property
     def mode(self) -> str:
-        return "hybride" if self.embeddings is not None else "lexicale"
+        return "hybride" if self.embedding_model else "lexicale"
 
-    def _lexical(self) -> BM25:
-        if self._bm25 is None:
-            self._bm25 = BM25([tokenize(chunk.searchable) for chunk in self.chunks])
-        return self._bm25
+    def has(self, roles: tuple[str, ...]) -> bool:
+        return any(chunk.role in roles for chunk in self.chunks)
 
-    def positions(self, *, roles: tuple[str, ...] = (), doc_ids: tuple[str, ...] = ()) -> set[int] | None:
-        if not roles and not doc_ids:
-            return None
-        return {
-            i
-            for i, chunk in enumerate(self.chunks)
-            if (not roles or chunk.role in roles) and (not doc_ids or chunk.doc_id in doc_ids)
-        }
+    def _positions(self, found: list[tuple[str, int]]) -> list[int]:
+        return [self._where[key] for doc_id, position in found if (key := f"{doc_id}:{position}") in self._where]
 
     def search(
         self,
@@ -192,20 +162,25 @@ class RagIndex:
         queries: list[str],
         *,
         limit: int = CANDIDATES,
-        allowed: set[int] | None = None,
+        roles: tuple[str, ...] = (),
         query_vectors: np.ndarray | None = None,
     ) -> list[tuple[int, float]]:
-        """Recherche hybride : un classement lexical et un classement vectoriel par requête, fusionnés."""
+        """Recherche hybride : un classement par les mots et un par le sens pour chaque requête, fusionnés."""
         queries = [query for query in queries if query.strip()]
         if not queries or not self.chunks:
             return []
-        rankings = [_top(self._lexical().scores(tokenize(query)), PER_QUERY, allowed) for query in queries]
-        if self.embeddings is not None:
+        rankings = [
+            self._positions(self.store.search_words(self.campaign_id, tokenize(query), PER_QUERY, roles))
+            for query in queries
+        ]
+        if self.embedding_model:
             try:
                 vectors = query_vectors if query_vectors is not None else embed_texts(settings, queries)
-                similarities = vectors @ self.embeddings.T
-                for row in similarities:
-                    rankings.append(_top([float(value) for value in row], PER_QUERY, allowed))
+                for vector in vectors:
+                    found = self.store.search_vector(
+                        self.campaign_id, self.embedding_model, [float(v) for v in vector], PER_QUERY, roles
+                    )
+                    rankings.append(self._positions(found))
             except Exception as exc:  # noqa: BLE001 - la recherche lexicale suffit à continuer
                 log.warning("Recherche vectorielle indisponible (%s) : classement lexical seul.", type(exc).__name__)
         return rrf(rankings)[:limit]
@@ -222,63 +197,108 @@ class RagIndex:
         return found
 
 
-def index_keys(prefix: str) -> tuple[str, str]:
-    return f"{prefix}/index/chunks.json", f"{prefix}/index/embeddings.npy"
+def contextualize(
+    settings: Settings, filename: str, sections: list[DocSection], chunks: list[Chunk], language: str
+) -> tuple[dict[str, str], dict]:
+    """Phrase qui situe chaque passage dans son document. Rend ({clé du passage: phrase}, usage).
+
+    Le document entier précède chaque appel (préfixe commun, mis en cache de prompt) : le premier
+    lot part seul pour écrire le cache, les suivants le relisent de front. Un lot dont la réponse
+    est inexploitable laisse ses passages sans phrase : ils restent indexés par leurs titres."""
+    context = document_context(filename, sections)
+    system = prompts.render(prompts.QA_CHUNK_CONTEXT, language=language)
+    batches = [chunks[start : start + CONTEXT_BATCH] for start in range(0, len(chunks), CONTEXT_BATCH)]
+
+    def work(batch: list[Chunk]) -> tuple[dict[str, str], dict]:
+        user = "Passages à situer :\n\n" + "\n\n".join(
+            f'<passage n="{n}" titres="{chunk.path}">\n{chunk.text}\n</passage>' for n, chunk in enumerate(batch)
+        )
+        try:
+            text, counts = _complete(
+                settings, settings.llm_model_review, system, user, 1500, "contexte des passages", reasoning="none", context=context
+            )
+            items = parse_json(text).get("contextes") or []
+        except Exception as exc:  # noqa: BLE001 - un passage sans phrase de contexte reste trouvable par ses titres
+            log.warning("Phrases de contexte impossibles pour %s (%s).", filename, type(exc).__name__)
+            return {}, {}
+        found: dict[str, str] = {}
+        for item in items if isinstance(items, list) else []:
+            try:
+                chunk = batch[int(item["n"])]
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            sentence = " ".join(str(item.get("contexte") or "").split())[:CONTEXT_CHARS]
+            if sentence:
+                found[chunk.key] = sentence
+        return found, counts
+
+    contexts: dict[str, str] = {}
+    usage: dict = {}
+    carried = runctx.carry(work)
+    results = [carried(batches[0])] if batches else []
+    with ThreadPoolExecutor(max_workers=CONTEXT_WORKERS) as pool:
+        results += list(pool.map(carried, batches[1:]))
+    for found, counts in results:
+        contexts.update(found)
+        add_usage(usage, counts)
+    return contexts, usage
 
 
-def build_index(settings: Settings, storage: Storage, prefix: str, chunks: list[Chunk]) -> RagIndex:
-    """Construit l'index de la campagne et le range sur S3. Les vecteurs déjà calculés sont repris."""
-    chunks_key, vectors_key = index_keys(prefix)
-    index = RagIndex(chunks=chunks)
-    if settings.embedding_model and chunks:
-        known: dict[str, np.ndarray] = {}
+def search_text(chunk: Chunk) -> str:
+    """Mots normalisés d'un passage (sans accents ni mots vides), tels que la base les indexe."""
+    return " ".join(tokenize(chunk.searchable))
+
+
+def build_index(settings: Settings, store: ChunkStore, campaign_id: str, chunks: list[Chunk]) -> RagIndex:
+    """Range les passages de la campagne dans la base. Un document inchangé n'est pas réécrit et
+    un vecteur déjà calculé (même texte, même modèle) est repris."""
+    model = settings.embedding_model
+    by_doc: dict[str, list[Chunk]] = {}
+    for chunk in chunks:
+        by_doc.setdefault(chunk.doc_id, []).append(chunk)
+    stored: dict[str, list] = {}
+    for item in store.load(campaign_id):
+        stored.setdefault(item.chunk.doc_id, []).append(item)
+
+    def unchanged(doc_id: str, items: list[Chunk]) -> bool:
+        previous = stored.get(doc_id) or []
+        return (
+            [item.digest for item in previous] == [chunk.digest for chunk in items]
+            and [item.chunk.role for item in previous] == [chunk.role for chunk in items]
+            and all((item.embedded and item.embedding_model == model) if model else not item.embedded for item in previous)
+        )
+
+    changed = {doc_id: items for doc_id, items in by_doc.items() if not unchanged(doc_id, items)}
+    index = RagIndex(campaign_id=campaign_id, chunks=chunks, store=store)
+    known: dict[str, Sequence[float]] = {}
+    if model and changed:
         try:
-            if storage.exists(chunks_key) and storage.exists(vectors_key):
-                previous = storage.get_json(chunks_key)
-                if previous.get("embedding_model") == settings.embedding_model:
-                    matrix = np.load(io.BytesIO(storage.get_bytes(vectors_key)))
-                    known = {item["digest"]: matrix[i] for i, item in enumerate(previous["chunks"]) if i < len(matrix)}
-        except Exception:  # noqa: BLE001 - un ancien index illisible est simplement recalculé
-            known = {}
-        try:
-            missing = [chunk for chunk in chunks if chunk.digest not in known]
+            known = dict(store.vectors(campaign_id, model))
+            missing = list({chunk.digest: chunk for items in changed.values() for chunk in items if chunk.digest not in known}.values())
             if missing:
                 fresh = embed_texts(settings, [chunk.searchable for chunk in missing])
-                known.update({chunk.digest: fresh[i] for i, chunk in enumerate(missing)})
-            index.embeddings = np.vstack([known[chunk.digest] for chunk in chunks]).astype(np.float32)
-            index.embedding_model = settings.embedding_model
+                known.update({chunk.digest: [float(v) for v in fresh[i]] for i, chunk in enumerate(missing)})
+        except StoreError:
+            raise
         except Exception as exc:  # noqa: BLE001 - sans embeddings, la recherche reste lexicale
             index.embedding_error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
             log.warning("Embeddings indisponibles (%s) : recherche lexicale seule.", index.embedding_error)
-    storage.put_json(
-        chunks_key,
-        {
-            "embedding_model": index.embedding_model,
-            "embedding_error": index.embedding_error,
-            "mode": index.mode,
-            "chunks": [chunk.to_dict() for chunk in chunks],
-        },
-    )
-    if index.embeddings is not None:
-        buffer = io.BytesIO()
-        np.save(buffer, index.embeddings)
-        storage.put_bytes(vectors_key, buffer.getvalue())
+    for doc_id, items in changed.items():
+        vectors = [known[chunk.digest] for chunk in items] if model and not index.embedding_error else None
+        store.replace_document(campaign_id, doc_id, items, [search_text(chunk) for chunk in items], vectors, model)
+    store.keep_documents(campaign_id, list(by_doc))
+    if model and chunks and not index.embedding_error:
+        index.embedding_model = model
     return index
 
 
-def load_index(storage: Storage, prefix: str) -> RagIndex:
-    chunks_key, vectors_key = index_keys(prefix)
-    data = storage.get_json(chunks_key)
-    chunks = [Chunk(**{k: v for k, v in item.items() if k != "digest"}) for item in data["chunks"]]
-    index = RagIndex(
-        chunks=chunks,
-        embedding_model=data.get("embedding_model", ""),
-        embedding_error=data.get("embedding_error", ""),
-    )
-    if index.embedding_model and storage.exists(vectors_key):
-        matrix = np.load(io.BytesIO(storage.get_bytes(vectors_key)))
-        if len(matrix) == len(chunks):
-            index.embeddings = matrix
+def load_index(settings: Settings, store: ChunkStore, campaign_id: str) -> RagIndex:
+    """Index d'une campagne déjà ingérée (vide si la base n'a aucun passage pour elle)."""
+    stored = store.load(campaign_id)
+    index = RagIndex(campaign_id=campaign_id, chunks=[item.chunk for item in stored], store=store)
+    model = settings.embedding_model
+    if model and stored and all(item.embedded and item.embedding_model == model for item in stored):
+        index.embedding_model = model
     return index
 
 
@@ -370,8 +390,7 @@ def retrieve(
     queries = rewrite_queries(settings, requirement, usage) if advanced else [
         f"{requirement['title']}. {requirement['statement']}"[:600]
     ]
-    allowed = index.positions(roles=roles)
-    fused = index.search(settings, queries, allowed=allowed)
+    fused = index.search(settings, queries, roles=roles)
     candidates = [position for position, _ in fused]
     # La section d'où vient l'exigence compte toujours parmi les candidats (document parent).
     source = requirement.get("source") or {}
@@ -389,7 +408,7 @@ def retrieve(
     expanded = list(kept)
     for position in kept[:3]:
         for other in index.neighbours(position):
-            if other not in expanded and len(expanded) < keep + 3 and (allowed is None or other in allowed):
+            if other not in expanded and len(expanded) < keep + 3 and (not roles or index.chunks[other].role in roles):
                 expanded.append(other)
     scores = dict(fused)
     passages = [

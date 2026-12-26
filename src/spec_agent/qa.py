@@ -24,28 +24,47 @@ from typing import Iterator
 from strands import Agent
 
 from . import agent as agent_mod
-from . import failures, live, prompts, qa_rag, runctx, tracing
+from . import failures, live, prompts, qa_extract, qa_rag, qa_store, runctx, tracing
 from .config import Settings
 from .index import _complete, add_usage, parse_json
-from .qa_docs import Chunk, DocSection, DocumentError, chunk_document, split_sections, to_markdown
+from .qa_docs import (
+    Chunk,
+    DocSection,
+    DocumentError,
+    chunk_document,
+    chunks_from_pieces,
+    read_document,
+    split_sections,
+)
+from .qa_extract import (  # noqa: F401 - noms gardés ici pour les appelants et les tests
+    EXTRACT_GROUP_CHARS,
+    EXTRACT_MIN_CHARS,
+    IN_CONTEXT,
+    MAP_REDUCE,
+    MAX_REQUIREMENTS,
+    PRIORITIES,
+    SINGLE_PASS,
+    TYPES,
+    ModelOutputError,
+    TruncatedAnswer,
+    _clean,
+    _extract_group,
+    _halves,
+    _squash,
+    choose_mode,
+    group_sections,
+    number_requirements,
+    split_text,
+)
 from .qa_gherkin import GherkinError, ParsedFeature, parse_feature
 from .storage import Storage
 from .tracing import observe
 
-# Texte confié à un appel d'extraction (caractères). Une section dense donne une exigence toutes
-# les 150 à 200 lettres : au-delà de 6 000, la réponse JSON dépasse la limite de sortie et arrive
-# coupée. Les sections plus longues sont découpées aux paragraphes.
-EXTRACT_GROUP_CHARS = 6_000
-# En dessous, un texte dont la réponse est encore coupée n'est plus redécoupé.
-EXTRACT_MIN_CHARS = 1_200
 EXTRACT_WORKERS = 4
 REFINE_BATCH = 5
 REFINE_WORKERS = 4
-MAX_REQUIREMENTS = 400
 MAX_COVERAGE_POINTS = 24
 
-TYPES = ("fonctionnelle", "regle_metier", "interface", "donnees", "securite", "performance", "contrainte")
-PRIORITIES = ("haute", "moyenne", "basse")
 POINT_TYPES = ("nominal", "alternatif", "equivalence", "limite", "regle", "erreur", "securite", "etat", "donnees")
 KIND_TAGS = ("nominal", "alternatif", "limite", "erreur", "regle", "securite", "donnees", "equivalence", "etat")
 
@@ -70,7 +89,7 @@ def reported(campaign_id: str, step: str, scope: str = "") -> Iterator[None]:
     except Exception as exc:
         try:
             body = {**failures.explain(exc), "step": step, "at": _now()}
-            if isinstance(exc, DocumentError):
+            if isinstance(exc, (DocumentError, qa_store.StoreError)):
                 body.update(message=str(exc), hint="", detail="")
             live.remember_failure(campaign_id, body, scope)
             key = f"{prefix_of(campaign_id)}/errors/{scope}.json" if scope else f"{prefix_of(campaign_id)}/error.json"
@@ -85,25 +104,51 @@ def reported(campaign_id: str, step: str, scope: str = "") -> Iterator[None]:
 # -- documents et index ---------------------------------------------------------------
 
 
-def ingest_documents(settings: Settings, storage: Storage, campaign_id: str, documents: list[dict]) -> qa_rag.RagIndex:
-    """Lit chaque document, le découpe, puis (re)construit l'index de recherche de la campagne.
+def ingest_documents(
+    settings: Settings,
+    storage: Storage,
+    campaign_id: str,
+    documents: list[dict],
+    store: qa_store.ChunkStore | None = None,
+    language: str = "",
+) -> qa_rag.RagIndex:
+    """Lit chaque document, le découpe, situe ses passages, puis les range dans la base de la campagne.
 
     `documents` : [{"id", "key", "filename", "role"}] avec `role` = "spec" ou "context".
+    Un document déjà lu n'est pas relu, un passage déjà situé n'est pas redemandé au modèle et un
+    document inchangé n'est pas réécrit en base.
     """
     prefix = prefix_of(campaign_id)
+    store = store or qa_store.open_store(settings)
     chunks: list[Chunk] = []
+    usage: dict = {}
     for document in documents:
         doc_prefix = f"{prefix}/documents/{document['id']}"
         sections_key = f"{doc_prefix}/sections.json"
+        pieces_key = f"{doc_prefix}/pieces.json"
         if storage.exists(sections_key):
             sections = [DocSection(**item) for item in storage.get_json(sections_key)["sections"]]
         else:
             live.status(f"Lecture de « {document['filename']} »")
-            markdown = to_markdown(document["filename"], storage.get_bytes(document["key"]))
+            markdown, reading = read_document(
+                settings, document["filename"], storage.get_bytes(document["key"]), cache=_StoredTexts(storage, f"{doc_prefix}/pdf")
+            )
+            add_usage(usage, reading.pop("usage", None) or {})
+            if reading.get("fallback"):
+                live.status(f"« {document['filename']} » : lecture simple ({reading['fallback']})", level="warn")
+            if reading.get("ocr"):
+                live.status(f"« {document['filename']} » : pages numérisées lues par reconnaissance de caractères")
             sections = split_sections(markdown)
             if not sections:
                 raise DocumentError(f"Le document « {document['filename']} » ne contient aucun texte exploitable.")
+            # Passages découpés par Docling d'après la structure du document ; sans Docling, le
+            # Markdown est découpé ici.
+            pieces = reading.pop("pieces", None) or []
+            reading["chunker"] = "docling" if pieces else "simple"
+            if pieces:
+                storage.put_json(pieces_key, {"pieces": pieces})
             storage.put_text(f"{doc_prefix}/text.md", markdown)
+            storage.put_json(f"{doc_prefix}/meta.json", {"filename": document["filename"], **reading})
             storage.put_json(
                 sections_key,
                 {
@@ -114,12 +159,120 @@ def ingest_documents(settings: Settings, storage: Storage, campaign_id: str, doc
                     "sections": [section.to_dict() for section in sections],
                 },
             )
-        chunks += chunk_document(document["id"], document["filename"], document["role"], sections)
-    live.status(f"Index de recherche : {len(chunks)} passages dans {len(documents)} document(s)")
-    index = qa_rag.build_index(settings, storage, prefix, chunks)
+        pieces = storage.get_json(pieces_key).get("pieces") if storage.exists(pieces_key) else None
+        found = chunks_from_pieces(document["id"], document["filename"], document["role"], sections, pieces) if pieces else []
+        found = found or chunk_document(document["id"], document["filename"], document["role"], sections)
+        if settings.qa_chunk_context:
+            add_usage(usage, _situate(settings, storage, doc_prefix, document, sections, found, language or settings.language))
+        chunks += found
+    situated = sum(1 for chunk in chunks if chunk.context)
+    live.status(
+        f"Passages enregistrés en base : {len(chunks)} dans {len(documents)} document(s)"
+        + (f", dont {situated} situé(s) dans leur document" if situated else "")
+    )
+    index = qa_rag.build_index(settings, store, campaign_id, chunks)
+    index.usage = usage
     if index.embedding_error:
         live.status("Embeddings indisponibles : la recherche se fera sur les mots seulement.", level="warn")
+    # Ce que l'API affiche de l'ingestion (elle ne lit pas la table des passages).
+    storage.put_json(
+        f"{prefix}/ingest.json",
+        {
+            "mode": index.mode,
+            "chunks": len(chunks),
+            "situated": situated,
+            "embedding_model": index.embedding_model,
+            "embedding_error": index.embedding_error,
+            **document_readings(storage, campaign_id, documents),
+        },
+    )
     return index
+
+
+class _StoredTexts:
+    """Textes gardés sur S3 sous un préfixe : les lots de pages d'un PDF déjà transcrits."""
+
+    def __init__(self, storage: Storage, prefix: str) -> None:
+        self._storage, self._prefix = storage, prefix
+
+    def get(self, key: str) -> str | None:
+        path = f"{self._prefix}/{key}"
+        return self._storage.get_text(path) if self._storage.exists(path) else None
+
+    def put(self, key: str, text: str) -> None:
+        self._storage.put_text(f"{self._prefix}/{key}", text)
+
+
+def _situate(
+    settings: Settings, storage: Storage, doc_prefix: str, document: dict, sections: list[DocSection], chunks: list[Chunk], language: str
+) -> dict:
+    """Donne à chaque passage du document la phrase qui le situe (`qa_rag.contextualize`). Rend l'usage.
+
+    Les phrases sont gardées sur S3 avec le document, par empreinte de passage : une nouvelle
+    tâche ne redemande que celles qui manquent. Un document d'un seul passage n'a rien à situer,
+    et un document trop long pour être joint à un appel garde ses seuls titres."""
+    key = f"{doc_prefix}/contexts.json"
+    saved = storage.get_json(key) if storage.exists(key) else {}
+    contexts: dict[str, str] = dict(saved.get("contexts") or {}) if isinstance(saved, dict) else {}
+    usage: dict = {}
+    missing = [chunk for chunk in chunks if chunk.key not in contexts]
+    if missing and len(chunks) > 1:
+        if sum(len(section.text) for section in sections) > settings.qa_context_max_chars:
+            live.status(f"« {document['filename']} » : trop long pour situer ses passages, ils gardent leurs titres", level="warn")
+        else:
+            live.status(f"« {document['filename']} » : {len(missing)} passage(s) à situer dans le document")
+            fresh, usage = qa_rag.contextualize(settings, document["filename"], sections, missing, language)
+            if len(fresh) < len(missing):
+                live.status(
+                    f"« {document['filename']} » : {len(missing) - len(fresh)} passage(s) sans phrase de contexte, indexés par leurs titres",
+                    level="warn",
+                )
+            if fresh:
+                contexts.update(fresh)
+                storage.put_json(key, {"contexts": contexts})
+    for chunk in chunks:
+        chunk.context = contexts.get(chunk.key, "")
+    return usage
+
+
+def stored_documents(storage: Storage, campaign_id: str) -> list[dict]:
+    """Documents déjà lus d'une campagne, retrouvés sur S3 (`sections.json` de chacun)."""
+    prefix = f"{prefix_of(campaign_id)}/documents/"
+    documents = []
+    for key in sorted(storage.list_keys(prefix)):
+        if key.endswith("/sections.json"):
+            data = storage.get_json(key)
+            documents.append({"id": data["doc_id"], "key": "", "filename": data["filename"], "role": data["role"]})
+    return documents
+
+
+def open_index(settings: Settings, storage: Storage, campaign_id: str) -> qa_rag.RagIndex:
+    """Index d'une campagne déjà ingérée. Une campagne d'avant pgvector (passages sur S3 seulement)
+    est rangée en base à partir de ses textes déjà lus, sans relire les originaux."""
+    store = qa_store.open_store(settings)
+    index = qa_rag.load_index(settings, store, campaign_id)
+    if index.chunks:
+        return index
+    documents = stored_documents(storage, campaign_id)
+    if not documents:
+        raise DocumentError("Cette campagne n'a aucun document lu : relancez l'extraction des exigences.")
+    live.status("Passages absents de la base : documents de la campagne rangés à nouveau")
+    return ingest_documents(settings, storage, campaign_id, documents, store)
+
+
+def document_readings(storage: Storage, campaign_id: str, documents: list[dict]) -> dict:
+    """Comment chaque document a été lu (modèle, Docling ou lecture simple) et découpé."""
+    readers: dict[str, str] = {}
+    chunkers: dict[str, str] = {}
+    ocr: list[str] = []
+    for document in documents:
+        key = f"{prefix_of(campaign_id)}/documents/{document['id']}/meta.json"
+        meta = storage.get_json(key) if storage.exists(key) else {}
+        readers[document["filename"]] = str(meta.get("reader") or "simple")
+        chunkers[document["filename"]] = str(meta.get("chunker") or "simple")
+        if meta.get("ocr"):
+            ocr.append(document["filename"])
+    return {"readers": readers, "chunkers": chunkers, "ocr_documents": ocr}
 
 
 def _sections_of(storage: Storage, campaign_id: str, document: dict) -> list[DocSection]:
@@ -128,169 +281,6 @@ def _sections_of(storage: Storage, campaign_id: str, document: dict) -> list[Doc
 
 
 # -- étape 1 : exigences -----------------------------------------------------------------
-
-
-class ModelOutputError(RuntimeError):
-    """Réponse du modèle inexploitable après découpage : rejouer la tâche donnerait le même résultat."""
-
-
-def split_text(text: str, limit: int) -> list[str]:
-    """Coupe un texte en morceaux d'au plus `limit` caractères, aux paragraphes puis aux lignes."""
-    if len(text) <= limit:
-        return [text]
-    parts: list[str] = []
-    current = ""
-    for block in re.split(r"(?<=\n)\s*\n", text):
-        pieces = [block]
-        if len(block) > limit:  # paragraphe géant (tableau, liste) : coupé aux lignes, puis au plus court
-            pieces = []
-            for line in block.splitlines(keepends=True):
-                pieces += [line[i : i + limit] for i in range(0, len(line), limit)]
-        for piece in pieces:
-            if current and len(current) + len(piece) > limit:
-                parts.append(current)
-                current = ""
-            current += piece
-    if current.strip():
-        parts.append(current)
-    return parts
-
-
-def group_sections(sections: list[DocSection], limit: int = EXTRACT_GROUP_CHARS) -> list[list[DocSection]]:
-    """Regroupe les petites sections et découpe les longues : chaque groupe tient dans un appel.
-
-    Les morceaux d'une section longue gardent son identifiant et son titre.
-    """
-    groups: list[list[DocSection]] = []
-    size = 0
-    for section in sections:
-        for text in split_text(section.text, limit):
-            part = DocSection(id=section.id, index=section.index, title=section.title, text=text)
-            if groups and size + len(text) <= limit:
-                groups[-1].append(part)
-                size += len(text)
-            else:
-                groups.append([part])
-                size = len(text)
-    return groups
-
-
-def _halves(group: list[DocSection]) -> list[list[DocSection]]:
-    """Deux moitiés d'un groupe dont la réponse a été coupée ; vide s'il est déjà trop petit."""
-    if len(group) > 1:
-        middle = len(group) // 2
-        return [group[:middle], group[middle:]]
-    section = group[0]
-    if len(section.text) <= EXTRACT_MIN_CHARS:
-        return []
-    parts = split_text(section.text, max(len(section.text) // 2 + 200, EXTRACT_MIN_CHARS))
-    if len(parts) < 2:
-        return []
-    return [[DocSection(id=section.id, index=section.index, title=section.title, text=text)] for text in parts]
-
-
-def _clean(value: object, limit: int) -> str:
-    return " ".join(str(value or "").split())[:limit]
-
-
-def _normalize_requirement(item: dict, document: dict, sections: dict[str, DocSection], fallback: DocSection) -> dict | None:
-    title, statement = _clean(item.get("titre"), 160), _clean(item.get("enonce"), 1200)
-    if not statement:
-        return None
-    section = sections.get(str(item.get("section") or "").strip(), fallback)
-    quote = _clean(item.get("extrait"), 400)
-    kind = str(item.get("type") or "").strip().lower()
-    priority = str(item.get("priorite") or "").strip().lower()
-    criteria = [_clean(c, 400) for c in item.get("criteres") or [] if _clean(c, 400)] if isinstance(item.get("criteres"), list) else []
-    return {
-        "title": title or statement[:80],
-        "statement": statement,
-        "type": kind if kind in TYPES else "fonctionnelle",
-        "priority": priority if priority in PRIORITIES else "moyenne",
-        "criteria": criteria[:12],
-        "testable": item.get("testable") is not False,
-        "note": _clean(item.get("note"), 400),
-        "source": {
-            "doc_id": document["id"],
-            "filename": document["filename"],
-            "section_id": section.id,
-            "section_title": section.title,
-            "quote": quote,
-            # L'extrait est-il bien dans la section ? Sinon l'écran le signale au relecteur.
-            "quote_found": bool(quote) and _squash(quote) in _squash(section.text),
-        },
-    }
-
-
-def _squash(text: str) -> str:
-    return re.sub(r"[\W_]+", " ", text.lower()).strip()
-
-
-def _extract_group(
-    settings: Settings,
-    document: dict,
-    outline: list[str],
-    group: list[DocSection],
-    language: str,
-    sections: dict[str, DocSection] | None = None,
-) -> tuple[list[dict], dict]:
-    """Exigences d'un groupe de sections. Une réponse coupée par la limite de sortie fait redécouper
-    le groupe en deux plutôt que redemander la même chose ; `sections` porte les sections entières,
-    pour retrouver les extraits cités."""
-    body = "\n\n".join(f'<section id="{s.id}" titre="{s.title}">\n{s.text}\n</section>' for s in group)
-    user = (
-        f"Document : {document['filename']}\nPlan du document :\n"
-        + "\n".join(f"- {title}" for title in outline)
-        + f"\n\nSections à analyser :\n\n{body}"
-    )
-    by_id = {section.id: section for section in group} | (sections or {})
-    limit = max(settings.llm_max_tokens, 8000)
-    last_error: Exception | None = None
-    usage: dict = {}
-    for _ in range(2):  # une réponse illisible (hors coupure) est redemandée une fois
-        text, counts = _complete(
-            settings, settings.llm_model, prompts.render(prompts.QA_EXTRACT, language=language), user, limit, "extraction des exigences"
-        )
-        add_usage(usage, counts)
-        truncated = counts.get("outputTokens", 0) >= limit
-        try:
-            items = parse_json(text).get("exigences") or []
-        except (ValueError, AttributeError) as exc:
-            last_error = exc
-            if truncated:
-                break
-            continue
-        found = [
-            normalized
-            for item in items
-            if isinstance(item, dict) and (normalized := _normalize_requirement(item, document, by_id, by_id[group[0].id]))
-        ]
-        return found, usage
-    halves = _halves(group) if counts.get("outputTokens", 0) >= limit else []
-    if halves:
-        live.status(f"{group[0].title[:80]} : réponse trop longue, texte redécoupé en {len(halves)}", level="warn")
-        found = []
-        for half in halves:
-            items, more = _extract_group(settings, document, outline, half, language, sections)
-            found += items
-            add_usage(usage, more)
-        return found, usage
-    raise ModelOutputError(f"Le modèle n'a pas renvoyé d'exigences lisibles pour « {group[0].title} » ({last_error}).")
-
-
-def number_requirements(found: list[dict]) -> list[dict]:
-    """Retire les doublons (même énoncé) et numérote EX-001, EX-002… dans l'ordre du document."""
-    seen: set[str] = set()
-    numbered = []
-    for item in found:
-        key = _squash(item["statement"])
-        if key in seen:
-            continue
-        seen.add(key)
-        numbered.append({"id": f"EX-{len(numbered) + 1:03d}", **item, "refined": False})
-        if len(numbered) >= MAX_REQUIREMENTS:
-            break
-    return numbered
 
 
 @observe(name="extraction des exigences", as_type="agent", capture_input=False, capture_output=False)
@@ -307,44 +297,67 @@ def extract_requirements(
         raise DocumentError("Aucune spécification à analyser : chargez le document principal.")
     usage: dict = {}
     found: list[dict] = []
+    threshold = settings.qa_single_pass_max_chars
+    extraction = {
+        "mode": SINGLE_PASS,
+        "chars": 0,
+        "threshold": threshold,
+        "passes": settings.qa_extract_passes,
+        "groups": 0,
+        "rechecked": 0,
+        "recovered": 0,
+        "candidates": 0,
+        "merged": 0,
+        "fallback": "",
+    }
     with runctx.bind(campaign_id, "exigences", prompts=prompts.store(settings).resolve_all()):
         live.emit("scope_start", title="Extraction des exigences")
         if attempt:
             live.status(f"Nouvelle tentative ({attempt + 1}) après une erreur : les parties déjà lues sont gardées.", level="warn")
         try:
-            ingest_documents(settings, storage, campaign_id, documents)
+            index = ingest_documents(settings, storage, campaign_id, documents, language=language)
+            add_usage(usage, index.usage)
             for document in specs:
                 sections = _sections_of(storage, campaign_id, document)
-                groups = group_sections(sections)
-                outline = [section.title for section in sections]
-                live.status(f"« {document['filename']} » : {len(sections)} sections à lire")
-
-                whole = {section.id: section for section in sections}
-
-                def work(
-                    group: list[DocSection],
-                    document: dict = document,
-                    outline: list[str] = outline,
-                    whole: dict[str, DocSection] = whole,
-                ) -> tuple[list[dict], dict]:
-                    titles = ", ".join(dict.fromkeys(section.title for section in group))[:120]
-                    # Un groupe déjà lu (tentative précédente de la tâche) n'est pas redemandé au modèle.
-                    digest = hashlib.sha256("\x00".join([language, *(s.id + s.text for s in group)]).encode()).hexdigest()[:20]
-                    key = f"{prefix}/extract/{document['id']}-{digest}.json"
-                    saved = storage.get_json(key) if storage.exists(key) else None
-                    if isinstance(saved, dict) and isinstance(saved.get("items"), list):
-                        live.status(f"{titles} : {len(saved['items'])} exigence(s), déjà lues")
-                        return saved["items"], {}
-                    items, counts = _extract_group(settings, document, outline, group, language, whole)
-                    storage.put_json(key, {"items": items})
-                    live.status(f"{titles} : {len(items)} exigence(s)")
-                    return items, counts
-
-                with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
-                    for items, counts in pool.map(runctx.carry(work), groups):
-                        found += items
-                        add_usage(usage, counts)
-            requirements = number_requirements(found)
+                chars = sum(len(section.text) for section in sections)
+                extraction["chars"] += chars
+                mode = choose_mode(chars, threshold, settings.qa_context_max_chars)
+                if mode == SINGLE_PASS:
+                    items, counts, done = _single_pass(settings, storage, prefix, document, sections, language, extraction)
+                    found += items
+                    add_usage(usage, counts)
+                    if not done:  # réponse coupée : lecture par parties, le document entier restant joint
+                        mode = choose_mode(threshold + 1, threshold, max(settings.qa_context_max_chars, chars))
+                if mode != SINGLE_PASS:
+                    # Un document lu avec son plan seul l'emporte dans le résumé : c'est le mode le moins sûr.
+                    extraction["mode"] = MAP_REDUCE if MAP_REDUCE in (mode, extraction["mode"]) else IN_CONTEXT
+                    items, counts, tally = _map(
+                        settings, storage, prefix, document, sections, language, in_context=mode == IN_CONTEXT
+                    )
+                    for name, value in tally.items():
+                        extraction[name] += value
+                    found += items
+                    add_usage(usage, counts)
+            found = qa_extract.dedupe(found)
+            extraction["candidates"] = len(found)
+            # Une règle peut sortir deux fois : de deux parties du document, ou de deux lectures qui
+            # l'ont appuyée sur des phrases différentes.
+            if (extraction["mode"] != SINGLE_PASS or extraction["recovered"]) and len(found) > 1:
+                live.status(f"Consolidation : {len(found)} exigences relevées, recherche de celles qui se répètent")
+                try:
+                    found, details, counts = qa_extract.consolidate(settings, found, language)
+                    add_usage(usage, counts)
+                    extraction["merged"] = details["merged"]
+                    live.status(
+                        f"Consolidation : {details['compared']} exigence(s) comparée(s), {details['merged']} fusionnée(s)"
+                    )
+                except Exception as exc:  # noqa: BLE001 - les exigences relevées restent valables sans consolidation
+                    extraction["fallback"] = "reduce_failed"
+                    live.status(
+                        f"Consolidation impossible ({type(exc).__name__}) : seuls les énoncés identiques ont été réunis.",
+                        level="warn",
+                    )
+            requirements = number_requirements(found, deduplicate=False)
             if not requirements:
                 raise DocumentError(
                     "Aucune exigence relevée dans ce document. Vérifiez qu'il s'agit bien d'une spécification."
@@ -359,12 +372,123 @@ def extract_requirements(
         "model": settings.llm_model_label,
         "generated_at": _now(),
         "usage": usage,
+        "extraction": extraction,
         "requirements": requirements,
     }
     storage.put_json(f"{prefix}/requirements.json", data)
-    summary = summarize_requirements(requirements)
+    summary = {
+        **summarize_requirements(requirements),
+        "extraction_mode": extraction["mode"],
+        "extraction": extraction,
+        "chunks": len(index.chunks),
+        "search_mode": index.mode,
+        **document_readings(storage, campaign_id, documents),
+    }
     tracing.annotate(output=summary, metadata={k: str(v) for k, v in usage.items()})
     return summary
+
+
+def _single_pass(
+    settings: Settings, storage: Storage, prefix: str, document: dict, sections: list[DocSection], language: str, extraction: dict
+) -> tuple[list[dict], dict, bool]:
+    """Document sous le seuil : un appel par lecture. Rend aussi `False` si la réponse est coupée (rien n'est gardé)."""
+    passes = settings.qa_extract_passes
+    digest = hashlib.sha256(
+        "\x00".join([language, "single", str(passes), *(s.id + s.text for s in sections)]).encode()
+    ).hexdigest()[:20]
+    key = f"{prefix}/extract/{document['id']}-{digest}.json"
+    saved = storage.get_json(key) if storage.exists(key) else None
+    if isinstance(saved, dict) and isinstance(saved.get("items"), list):
+        live.status(f"« {document['filename']} » : {len(saved['items'])} exigence(s), déjà lues")
+        extraction["recovered"] += int(saved.get("recovered") or 0)
+        return saved["items"], {}, True
+    live.status(
+        f"« {document['filename']} » : lu en un seul passage ({len(sections)} sections)"
+        + (f", {passes} lectures" if passes > 1 else "")
+    )
+    try:
+        items, counts, recovered = qa_extract.extract_single_pass(settings, document, sections, language)
+    except TruncatedAnswer:
+        extraction["fallback"] = "truncated"
+        live.status(f"« {document['filename']} » : réponse trop longue pour un seul passage, lecture par parties", level="warn")
+        return [], {}, False
+    storage.put_json(key, {"items": items, "recovered": recovered})
+    extraction["recovered"] += recovered
+    live.status(
+        f"« {document['filename']} » : {len(items)} exigence(s)"
+        + (f", dont {recovered} retrouvée(s) à la relecture" if recovered else "")
+    )
+    return items, counts, True
+
+
+def _map(
+    settings: Settings,
+    storage: Storage,
+    prefix: str,
+    document: dict,
+    sections: list[DocSection],
+    language: str,
+    in_context: bool = False,
+) -> tuple[list[dict], dict, dict]:
+    """Document au-dessus du seuil : lu par groupes de sections. Rend (exigences, usage, décompte :
+    `groups`, `rechecked` groupes relus, `recovered` exigences retrouvées par une lecture suivante).
+
+    `in_context` : chaque appel reçoit le document entier avant sa portion. Le premier groupe est
+    alors lu seul, pour écrire le cache de prompt que les suivants, lancés en parallèle, relisent."""
+    groups = group_sections(sections)
+    outline = [section.title for section in sections]
+    whole = {section.id: section for section in sections}
+    context = qa_extract.document_context(document, sections) if in_context else ""
+    passes = settings.qa_extract_passes
+    live.status(
+        f"« {document['filename']} » : lu en {len(groups)} parties ({len(sections)} sections), "
+        + ("le document entier joint à chacune" if in_context else "avec le plan du document")
+        + (f", {passes} lectures par partie" if passes > 1 else "")
+    )
+
+    def work(group: list[DocSection]) -> tuple[list[dict], dict, int, int]:
+        titles = ", ".join(dict.fromkeys(section.title for section in group))[:120]
+        # Un groupe déjà lu (tentative précédente de la tâche) n'est pas redemandé au modèle.
+        mode = "context" if in_context else "plan"
+        digest = hashlib.sha256(
+            "\x00".join([language, mode, str(passes), *(s.id + s.text for s in group)]).encode()
+        ).hexdigest()[:20]
+        key = f"{prefix}/extract/{document['id']}-{digest}.json"
+        saved = storage.get_json(key) if storage.exists(key) else None
+        if isinstance(saved, dict) and isinstance(saved.get("items"), list):
+            live.status(f"{titles} : {len(saved['items'])} exigence(s), déjà lues")
+            return saved["items"], {}, 0, int(saved.get("recovered") or 0)
+
+        def read(note: str) -> tuple[list[dict], dict]:
+            return _extract_group(settings, document, outline, group, language, whole, context=context, note=note)
+
+        items, counts, recovered = qa_extract.read_passes(read, passes, whole, titles)
+        rechecked = 0
+        if passes == 1 and not items and sum(len(section.text) for section in group) >= qa_extract.RECHECK_MIN_CHARS:
+            # Contrôle de complétude : une partie de cette taille sans exigence est relue une fois.
+            rechecked = 1
+            live.status(f"{titles} : aucune exigence, partie relue")
+            items, more = read(qa_extract.RECHECK_NOTE)
+            add_usage(counts, more)
+        storage.put_json(key, {"items": items, "recovered": recovered})
+        live.status(
+            f"{titles} : {len(items)} exigence(s)" + (f", dont {recovered} retrouvée(s) à la relecture" if recovered else "")
+        )
+        return items, counts, rechecked, recovered
+
+    found: list[dict] = []
+    usage: dict = {}
+    tally = {"groups": len(groups), "rechecked": 0, "recovered": 0}
+    carried = runctx.carry(work)
+    results = [carried(groups[0])] if in_context and groups else []
+    with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
+        results += list(pool.map(carried, groups[len(results) :]))
+    for items, counts, rechecked, recovered in results:
+        found += items
+        add_usage(usage, counts)
+        tally["rechecked"] += rechecked
+        tally["recovered"] += recovered
+    return found, usage, tally
 
 
 def summarize_requirements(requirements: list[dict]) -> dict:
@@ -462,11 +586,12 @@ def refine_requirements(
     with runctx.bind(campaign_id, "affinage", prompts=prompts.store(settings).resolve_all()):
         live.emit("scope_start", title="Affinage par les documents de contexte")
         try:
-            index = ingest_documents(settings, storage, campaign_id, documents)
-            if not index.positions(roles=("context",)):
+            index = ingest_documents(settings, storage, campaign_id, documents, language=language)
+            if not index.has(("context",)):
                 raise DocumentError("Aucun document de contexte à exploiter : chargez-en un d'abord.")
             batches = [requirements[i : i + REFINE_BATCH] for i in range(0, len(requirements), REFINE_BATCH)]
             usage: dict = dict(data.get("usage") or {})
+            add_usage(usage, index.usage)
             result: list[dict] = []
 
             def work(batch: list[dict]) -> tuple[list[dict], dict]:
@@ -754,7 +879,7 @@ def generate_tests(
     unknown = [rid for rid in requirement_ids if rid not in by_id or not _REQ_ID.match(rid)]
     if unknown:
         raise KeyError(f"Exigence inconnue : {', '.join(unknown)}")
-    index = qa_rag.load_index(storage, prefix)
+    index = open_index(settings, storage, campaign_id)
     pinned = prompts.store(settings).resolve_all()
     done: list[dict] = []
 

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../components/toast";
 import { Gherkin } from "./components/Gherkin";
 import { RequirementsPanel } from "./components/RequirementsPanel";
-import { MAX_SELECTION } from "./labels";
+import { DOCUMENT_TYPES, extractionLabel, MAX_SELECTION } from "./labels";
 import type { Requirement } from "./types";
 
 afterEach(cleanup);
@@ -83,6 +83,44 @@ describe("exigences de l'Agent QA", () => {
     expect(screen.getByText("Plafond précisé par les règles métier.")).toBeInTheDocument();
     expect(screen.getByText("Énoncé d'origine.")).toBeInTheDocument();
     expect(screen.getByText(/citation 2/)).toBeInTheDocument();
+  });
+});
+
+describe("lecture de la spécification", () => {
+  it("montre toutes les sources d'une exigence relevée à plusieurs endroits", async () => {
+    const second = { doc_id: "d1", filename: "spec.md", section_id: "s9", section_title: "Rappel des plafonds", quote: "plafond rappelé", quote_found: true };
+    const first = requirement(1).source;
+    renderPanel([requirement(1, { sources: [first, second], merged_from: 2 }), requirement(2)]);
+    await userEvent.click(screen.getByText("Exigence 1"));
+    expect(screen.getByText(/citation 1/)).toBeInTheDocument();
+    expect(screen.getByText(/plafond rappelé/)).toBeInTheDocument();
+    expect(screen.getByText(/Rappel des plafonds/)).toBeInTheDocument();
+    expect(screen.getByText(/énoncée à 2 endroits/)).toBeInTheDocument();
+  });
+
+  it("n'annonce pas plusieurs endroits pour une exigence à une seule source", async () => {
+    renderPanel([requirement(1)]);
+    await userEvent.click(screen.getByText("Exigence 1"));
+    expect(screen.getByText(/citation 1/)).toBeInTheDocument();
+    expect(screen.queryByText(/énoncée à/)).toBeNull();
+  });
+
+  it("dit comment la spécification a été lue", () => {
+    expect(extractionLabel({ extraction_mode: "single_pass" })).toBe("lue en un seul passage");
+    expect(extractionLabel({ extraction_mode: "in_context", extraction_groups: 12, merged: 3 })).toBe("lue en 12 parties, 3 doublons réunis");
+    expect(extractionLabel({ extraction_mode: "in_context", extraction_groups: 4, merged: 1 })).toBe("lue en 4 parties, 1 doublon réuni");
+    expect(extractionLabel({ extraction_mode: "in_context" })).toBe("lue par parties");
+    expect(extractionLabel({ extraction_mode: "map_reduce", extraction_groups: 60 })).toBe("lue en 60 parties (plan seul)");
+    expect(extractionLabel({ extraction_mode: "single_pass", recovered: 1 })).toBe("lue en un seul passage, 1 exigence retrouvée à la relecture");
+    expect(extractionLabel({ extraction_mode: "in_context", extraction_groups: 8, recovered: 5, merged: 2 })).toBe(
+      "lue en 8 parties, 5 exigences retrouvées à la relecture, 2 doublons réunis",
+    );
+    expect(extractionLabel({ recovered: 3 })).toBe("");
+    expect(extractionLabel({})).toBe("");
+  });
+
+  it("accepte les présentations et les pages web au dépôt", () => {
+    expect(DOCUMENT_TYPES).toEqual(expect.arrayContaining([".pdf", ".docx", ".pptx", ".html"]));
   });
 });
 
