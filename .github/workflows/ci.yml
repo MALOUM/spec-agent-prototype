@@ -109,8 +109,7 @@ jobs:
   parcours:
     name: Parcours complet (pile Docker, faux modèle)
     runs-on: ubuntu-latest
-    # L'image du worker embarque Docling et ses modèles : sa construction prend plusieurs minutes.
-    timeout-minutes: 45
+    timeout-minutes: 30
     needs: [worker, api, frontend]
     env:
       LLM_MODEL: openai/mock

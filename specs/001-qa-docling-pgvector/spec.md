@@ -168,3 +168,20 @@ Après une recherche sur le web, sur GitHub et dans la documentation des bibliot
 Sources de ces choix : LangExtract (lectures indépendantes fusionnées par position dans le texte), l'article GraphRAG (une relecture retrouve des éléments, davantage sur de petits morceaux), « Contextual Retrieval » d'Anthropic (phrase de contexte par passage), la documentation de Docling (`HybridChunker`) et de pgvector (recherche exacte filtrée, fusion par rangs).
 
 Non mesuré avec un vrai modèle : le gain de rappel de la seconde lecture, celui des phrases de contexte sur la recherche, et leur coût. Le jeu de référence est à constituer avec de vraies spécifications.
+
+## Amendement du 2026-12-26 (2) : PDF transcrits par un modèle, découpage structurel pour tous
+
+Fares a demandé si Docling avait vraiment un intérêt, puis l'état de l'art et le meilleur pipeline d'ingestion. Il a rappelé que l'intérêt est de bien découper le document, précisé qu'il passe par OpenRouter sur son Mac et par AWS (Bedrock) en entreprise, toujours par LiteLLM, demandé ce qui se passe quand le PDF est trop gros, puis validé (« Ok fais le nécessaire et prends en compte tout ça »). Ce qui change :
+
+- **FR-008 à FR-010 amendées** (lecture des PDF) : un PDF MUST être transcrit en Markdown par un modèle, appelé par la passerelle sous un alias propre, de sorte que le même code serve derrière Bedrock, Anthropic et OpenRouter. Le lecteur local de Docling (et sa reconnaissance de caractères) devient une option, désactivée par défaut, pour les PDF qui ne doivent pas quitter le worker.
+- **FR-027** : un PDF MUST être lu par lots de pages. Un lot dont la réponse est coupée MUST être recoupé et relu, jusqu'à la page seule ; une page seule coupée MUST être signalée.
+- **FR-028** : chaque lot transcrit MUST être gardé avec le document, pour qu'une tâche rejouée ne redemande que les lots qui manquent.
+- **FR-029** : chaque lot MUST recevoir la page qui le précède, à titre de contexte, et le programme MUST écarter cette page si elle a été transcrite. Tous les lots MUST recevoir le plan du document quand le PDF en porte un, et la même règle de niveaux de titres.
+- **FR-030** : si le modèle ne peut pas lire le PDF, la lecture simple MUST prendre le relais et le suivi MUST le dire. Un PDF au-delà du nombre de pages réglé MUST être refusé avant tout appel.
+- **FR-025 remplacée** : tous les documents, quel que soit leur format et leur lecteur, MUST être découpés en passages d'après leur structure (titres, paragraphes, listes, tableaux, blocs de code) par le découpeur de Docling, sans modèle. Le texte d'un passage MUST reprendre celui du document tel quel. Un tableau coupé MUST garder son en-tête. Si ce découpage n'est pas disponible, le découpage simple du Markdown MUST prendre le relais.
+- **FR-031** : l'image du worker MUST, par défaut, n'embarquer ni torch ni modèles.
+- **SC-011** : sur le parcours de la pile, le PDF est lu par le modèle de lecture et tous les documents sont découpés par Docling ; l'image du worker par défaut pèse nettement moins que les 5,41 Go mesurés avec le lecteur local.
+
+Sources de ces choix : ParseBench et le banc de tableaux de Horn et Keuper (2026 : les modèles de vision lisent mieux les PDF que Docling), la documentation d'Amazon Bedrock Knowledge Bases (lecture par « foundation model parser »), celles de LiteLLM et d'OpenRouter (PDF en base64 dans un bloc `file`), l'étude arXiv 2603.06976 (le découpage qui suit le contenu bat la taille fixe), la documentation de Docling (`docling-core`, `HybridChunker`).
+
+Vérifié : LiteLLM transmet le bloc `file` sans le modifier vers un fournisseur OpenRouter (requête capturée par un faux serveur). Non vérifié avec un vrai modèle : la fidélité de la transcription, les tableaux, les pages numérisées, la concordance des titres d'un lot à l'autre, le coût.

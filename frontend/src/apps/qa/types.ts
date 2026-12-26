@@ -38,7 +38,7 @@ export interface CampaignSummary {
   /** Exigences relevées deux fois et réunies par la consolidation. */
   merged?: number;
   extraction_fallback?: string;
-  /** Lecteur de chaque document : "docling" ou "simple". */
+  /** Lecteur de chaque document : "model" (PDF transcrit par le modèle), "docling" ou "simple". */
   readers?: Record<string, string>;
   /** Découpage en passages de chaque document : "docling" ou "simple". */
   chunkers?: Record<string, string>;

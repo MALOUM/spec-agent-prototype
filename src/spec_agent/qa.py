@@ -130,7 +130,10 @@ def ingest_documents(
             sections = [DocSection(**item) for item in storage.get_json(sections_key)["sections"]]
         else:
             live.status(f"Lecture de « {document['filename']} »")
-            markdown, reading = read_document(settings, document["filename"], storage.get_bytes(document["key"]))
+            markdown, reading = read_document(
+                settings, document["filename"], storage.get_bytes(document["key"]), cache=_StoredTexts(storage, f"{doc_prefix}/pdf")
+            )
+            add_usage(usage, reading.pop("usage", None) or {})
             if reading.get("fallback"):
                 live.status(f"« {document['filename']} » : lecture simple ({reading['fallback']})", level="warn")
             if reading.get("ocr"):
@@ -138,7 +141,8 @@ def ingest_documents(
             sections = split_sections(markdown)
             if not sections:
                 raise DocumentError(f"Le document « {document['filename']} » ne contient aucun texte exploitable.")
-            # Passages découpés par Docling (document lu par lui) ; sinon le Markdown est découpé ici.
+            # Passages découpés par Docling d'après la structure du document ; sans Docling, le
+            # Markdown est découpé ici.
             pieces = reading.pop("pieces", None) or []
             reading["chunker"] = "docling" if pieces else "simple"
             if pieces:
@@ -183,6 +187,20 @@ def ingest_documents(
         },
     )
     return index
+
+
+class _StoredTexts:
+    """Textes gardés sur S3 sous un préfixe : les lots de pages d'un PDF déjà transcrits."""
+
+    def __init__(self, storage: Storage, prefix: str) -> None:
+        self._storage, self._prefix = storage, prefix
+
+    def get(self, key: str) -> str | None:
+        path = f"{self._prefix}/{key}"
+        return self._storage.get_text(path) if self._storage.exists(path) else None
+
+    def put(self, key: str, text: str) -> None:
+        self._storage.put_text(f"{self._prefix}/{key}", text)
 
 
 def _situate(
@@ -243,7 +261,7 @@ def open_index(settings: Settings, storage: Storage, campaign_id: str) -> qa_rag
 
 
 def document_readings(storage: Storage, campaign_id: str, documents: list[dict]) -> dict:
-    """Comment chaque document a été lu et découpé (Docling ou lecture simple, reconnaissance de caractères)."""
+    """Comment chaque document a été lu (modèle, Docling ou lecture simple) et découpé."""
     readers: dict[str, str] = {}
     chunkers: dict[str, str] = {}
     ocr: list[str] = []

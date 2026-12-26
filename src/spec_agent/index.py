@@ -14,11 +14,13 @@ il est réutilisé par les runs suivants sur le même contenu.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Sequence
 
 import litellm
 
@@ -311,10 +313,15 @@ def _complete(
     generation: str = "appel",
     reasoning: str = "",
     context: str = "",
+    files: Sequence[tuple[str, str, bytes]] = (),
 ) -> tuple[str, dict]:
     """Appel simple au modèle. `context` : long texte commun à plusieurs appels (un document entier),
     placé avant `user` et marqué comme préfixe à mettre en cache de prompt : les appels suivants le
-    relisent à tarif réduit. Les jetons lus ou écrits en cache sont alors rendus avec le décompte."""
+    relisent à tarif réduit. Les jetons lus ou écrits en cache sont alors rendus avec le décompte.
+
+    `files` : fichiers joints à la question, `(nom, type MIME, contenu)`. Ils partent en base64 dans
+    un bloc `file`, le format que la passerelle LiteLLM traduit pour chaque fournisseur (Bedrock,
+    Anthropic, OpenRouter). Leur contenu n'est pas recopié dans les traces."""
     kwargs: dict = {}
     metadata = runctx.llm_metadata(generation) if settings.llm_trace_metadata else {}
     if metadata:
@@ -340,11 +347,24 @@ def _complete(
             # seuls un préfixe identique d'un appel à l'autre.
             block["cache_control"] = {"type": "ephemeral"}
         content = [block, {"type": "text", "text": user}]
-    messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+    traced = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+    messages = traced
+    if files:
+        parts = content if isinstance(content, list) else [{"type": "text", "text": user}]
+        attached = [
+            {
+                "type": "file",
+                "file": {"filename": name, "file_data": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
+            }
+            for name, mime, data in files
+        ]
+        noted = [{"type": "text", "text": f"[fichier joint : {name}, {len(data)} octets]"} for name, _, data in files]
+        messages = [traced[0], {"role": "user", "content": [*parts, *attached]}]
+        traced = [traced[0], {"role": "user", "content": [*parts, *noted]}]
     from . import llmtrace
 
     with llmtrace.generation(
-        generation, settings.label_of(model), messages, {"max_tokens": max_tokens, "reasoning_effort": reasoning}
+        generation, settings.label_of(model), traced, {"max_tokens": max_tokens, "reasoning_effort": reasoning}
     ) as observed:
         response = litellm.completion(model=model, messages=messages, max_tokens=max_tokens, **kwargs)
         usage = getattr(response, "usage", None)

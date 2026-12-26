@@ -329,8 +329,8 @@ def _fake_docling(monkeypatch, fail=None):
     created = []
 
     class Converter:
-        def __init__(self, format_options=None):
-            created.append(format_options)
+        def __init__(self, format_options=None, allowed_formats=None):
+            created.append(format_options or {"allowed": allowed_formats})
 
         def convert(self, source):
             if fail:
@@ -341,7 +341,7 @@ def _fake_docling(monkeypatch, fail=None):
         "docling": types.ModuleType("docling"),
         "docling.datamodel": types.ModuleType("docling.datamodel"),
         "docling.datamodel.base_models": types.SimpleNamespace(
-            InputFormat=types.SimpleNamespace(PDF="pdf"), DocumentStream=lambda name, stream: (name, stream.read())
+            InputFormat=types.SimpleNamespace(PDF="pdf", DOCX="docx", PPTX="pptx", HTML="html"), DocumentStream=lambda name, stream: (name, stream.read())
         ),
         "docling.datamodel.pipeline_options": types.SimpleNamespace(
             PdfPipelineOptions=lambda **kw: types.SimpleNamespace(**kw), RapidOcrOptions=lambda **kw: types.SimpleNamespace(**kw)
@@ -353,6 +353,7 @@ def _fake_docling(monkeypatch, fail=None):
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     qa_docs._docling_converter.cache_clear()
+    qa_docs._structure_converter.cache_clear()
     return created
 
 
@@ -360,15 +361,19 @@ def test_docling_reads_the_document_with_its_tables_and_ocr_settings(monkeypatch
     created = _fake_docling(monkeypatch)
     monkeypatch.setenv("DOCLING_ARTIFACTS_PATH", "/opt/modeles")
     monkeypatch.setattr(qa_docs, "_pdf_pages", lambda data: (2, 1))
-    text, meta = qa_docs.read_document(_settings(), "regles.pdf", b"%PDF-faux")
+    docling = _settings(qa_pdf_reader="docling")
+    text, meta = qa_docs.read_document(docling, "regles.pdf", b"%PDF-faux")
     assert "| IBAN | Le système refuse un IBAN" in text
-    assert meta == {"reader": "docling", "ocr": True, "pages": 2, "tables": 1, "fallback": "", "pieces": []}
+    pieces = meta.pop("pieces")
+    assert meta == {"reader": "docling", "ocr": True, "pages": 2, "tables": 1, "fallback": "", "usage": {}}
+    # Le découpage part du Markdown rendu par le lecteur : le tableau reste un tableau sous son titre.
+    assert [piece["headings"] for piece in pieces] == [["Règles"]] and "IBAN" in pieces[0]["text"] and pieces[0]["text"].startswith("| Champ")
     options = created[0]["pdf"]
     assert options.do_ocr is True and options.do_table_structure is True and options.artifacts_path == "/opt/modeles"
     assert options.ocr_options.lang == ["latin"]
     # OCR coupé par réglage : Docling lit toujours, sans reconnaissance de caractères.
     qa_docs._docling_converter.cache_clear()
-    _, meta = qa_docs.read_document(_settings(qa_ocr=False), "regles.pdf", b"%PDF-faux")
+    _, meta = qa_docs.read_document(_settings(qa_pdf_reader="docling", qa_ocr=False), "regles.pdf", b"%PDF-faux")
     assert meta["reader"] == "docling" and meta["ocr"] is False and created[-1]["pdf"].do_ocr is False
     assert qa_docs.ocr_languages(("fr", "en")) == ["latin"] and qa_docs.ocr_languages(("el", "en")) == ["iso:el"]
     qa_docs._docling_converter.cache_clear()
@@ -378,21 +383,22 @@ def test_markdown_never_goes_through_docling_and_simple_reading_takes_over(monke
     _fake_docling(monkeypatch, fail=RuntimeError("fichier refusé"))
     text, meta = qa_docs.read_document(_settings(), "spec.md", SPEC.encode())
     assert meta["reader"] == "simple" and meta["fallback"] == "" and text.startswith("# Portail client")
+    assert meta["pieces"][1]["headings"] == ["Portail client", "Connexion"], "découpé par Docling d'après ses titres"
     html = b"<html><head><style>p{}</style></head><body><h2>Connexion</h2><p>Le mot de passe compte au moins 12 caract&egrave;res.</p><ul><li>Blocage apr&egrave;s 5 &eacute;checs</li></ul></body></html>"
     text, meta = qa_docs.read_document(_settings(), "page.html", html)
     assert meta["reader"] == "simple" and "RuntimeError" in meta["fallback"]
     assert "## Connexion" in text and "au moins 12 caractères" in text and "- Blocage après 5 échecs" in text and "p{}" not in text
     with pytest.raises(qa_docs.DocumentError, match="PowerPoint"):
         qa_docs.read_document(_settings(), "diapos.pptx", b"PK-faux")
-    qa_docs._docling_converter.cache_clear()
+    qa_docs._structure_converter.cache_clear()
     # Docling coupé par réglage ou absent du worker : lecture simple, et le suivi dit pourquoi.
     _, meta = qa_docs.read_document(_settings(qa_docling=False), "page.html", html)
-    assert meta == {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": []}
+    assert meta == {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": [], "usage": {}}
     for name in [name for name in sys.modules if name.startswith("docling")]:
         monkeypatch.setitem(sys.modules, name, None)
     _, meta = qa_docs.read_document(_settings(), "page.html", html)
-    assert meta["reader"] == "simple" and "pas installé" in meta["fallback"]
-    qa_docs._docling_converter.cache_clear()
+    assert meta["reader"] == "simple" and "pas installé" in meta["fallback"] and meta["pieces"] == []
+    qa_docs._structure_converter.cache_clear()
 
 
 def test_unreadable_and_oversized_documents_are_refused_clearly(monkeypatch):
@@ -400,7 +406,7 @@ def test_unreadable_and_oversized_documents_are_refused_clearly(monkeypatch):
     monkeypatch.setattr(_FakeDocument, "export_to_markdown", lambda self, image_placeholder="": "  \n")
     monkeypatch.setattr(qa_docs, "_pdf_pages", lambda data: (3, 3))
     with pytest.raises(qa_docs.DocumentError, match="pas de texte lisible, même par reconnaissance"):
-        qa_docs.read_document(_settings(), "scan.pdf", b"%PDF-faux")
+        qa_docs.read_document(_settings(qa_pdf_reader="docling"), "scan.pdf", b"%PDF-faux")
     with pytest.raises(qa_docs.DocumentError, match="3 pages : la limite est de 2"):
         qa_docs.read_document(_settings(qa_max_pages=2), "scan.pdf", b"%PDF-faux")
     qa_docs._docling_converter.cache_clear()

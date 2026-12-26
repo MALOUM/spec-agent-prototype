@@ -9,17 +9,20 @@ Un document devient du texte Markdown, découpé deux fois :
 
 Formats lus : Markdown et texte brut, Word (.docx), PDF, PowerPoint (.pptx), HTML.
 
-Les PDF, Word, PowerPoint et HTML sont lus par **Docling** quand il est installé (extra
-`docling` du paquet, présent dans l'image Docker) : titres, listes, ordre de lecture et tableaux
-sont conservés, et les pages sans couche de texte (documents numérisés) sont lues par
-reconnaissance de caractères (RapidOCR). Sans Docling, ou s'il échoue sur un document, la
-lecture simple prend le relais (texte seul pour les PDF) et le suivi le dit. Markdown et texte
-brut sont déjà du texte : ils sont lus tels quels.
+Lecture
+- **PDF** : transcrit en Markdown par un modèle, par lots de pages (`qa_pdf`, réglage
+  `QA_PDF_READER=model`) : titres, listes, tableaux et pages numérisées. Si le modèle ne peut pas
+  le lire, la lecture simple prend le relais (texte seul) et le suivi le dit. `QA_PDF_READER=docling`
+  confie les PDF aux modèles locaux de Docling (image construite avec `WITH_DOCLING=true`).
+- **Word, PowerPoint, HTML** : lus par Docling, qui en reprend la structure sans aucun modèle.
+  Sans Docling, lecture simple.
+- **Markdown et texte brut** : déjà du texte, lus tels quels.
 
-Un document lu par Docling est aussi découpé en passages par Docling (`HybridChunker`) : le
-découpage suit la structure reconnue du document (paragraphes, listes, tableaux) plutôt que le
-texte Markdown, les petits éléments d'une même section sont réunis, et un tableau coupé garde
-son en-tête dans chaque passage. Les autres documents sont découpés ici, sur le Markdown.
+Découpage en passages : tous les documents passent par le découpeur de Docling (`HybridChunker`).
+Il suit la structure du document (paragraphes, listes, tableaux) plutôt que la taille du texte,
+réunit les petits éléments d'une même section, et répète l'en-tête d'un tableau coupé dans chaque
+passage. Le découpeur part du Markdown du document, quel que soit son lecteur, et en reprend le
+texte tel quel. Sans Docling, le Markdown est découpé ici (`chunk_document`).
 """
 
 from __future__ import annotations
@@ -43,8 +46,8 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^(```|~~~)")
 
 SUPPORTED_EXTENSIONS = (".md", ".markdown", ".txt", ".docx", ".pdf", ".pptx", ".html", ".htm")
-# Formats confiés à Docling quand il est disponible.
-DOCLING_EXTENSIONS = (".pdf", ".docx", ".pptx", ".html", ".htm")
+# Formats dont Docling reprend la structure sans modèle. Les PDF ont leur propre lecteur.
+DOCLING_EXTENSIONS = (".docx", ".pptx", ".html", ".htm")
 # Langues à alphabet latin : un seul modèle de reconnaissance de caractères les lit toutes.
 _LATIN_LANGUAGES = frozenset("fr en es de it pt nl ca da sv no fi pl cs ro hu tr".split())
 # Une section sans titre exploitable (PDF, texte brut) est découpée à cette taille.
@@ -285,6 +288,122 @@ def _docling_converter(ocr: bool, languages: tuple[str, ...]) -> Any:
 
 
 @lru_cache(maxsize=1)
+def _structure_converter() -> Any:
+    """Convertisseur Docling des formats à structure déclarée (Word, PowerPoint, HTML) :
+    le document est construit directement depuis le fichier, sans modèle."""
+    try:
+        from docling.datamodel.base_models import InputFormat
+        from docling.document_converter import DocumentConverter
+    except ImportError as exc:
+        raise DoclingUnavailable(str(exc)) from exc
+    return DocumentConverter(allowed_formats=[InputFormat.DOCX, InputFormat.PPTX, InputFormat.HTML])
+
+
+def _convert(converter: Any, filename: str, data: bytes) -> Any:
+    from docling.datamodel.base_models import DocumentStream
+
+    return converter.convert(DocumentStream(name=filename, stream=io.BytesIO(data))).document
+
+
+_LIST_ITEM = re.compile(r"^\s*(?:([-*+])|(\d+[.)]))\s+(.*)$")
+_TABLE_RULE = re.compile(r"\s*\|?[\s:|-]+\|?\s*")
+
+
+def _table_rows(block: str) -> list[list[str]]:
+    rows = []
+    for line in block.splitlines():
+        if _TABLE_RULE.fullmatch(line) and "-" in line:
+            continue
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        rows.append(cells)
+    return rows
+
+
+def markdown_document(markdown: str) -> Any:
+    """Document Docling d'un texte Markdown : titres, paragraphes, listes, tableaux, blocs de code.
+
+    Le texte de chaque élément est repris tel quel (mise en forme en ligne comprise) : un passage
+    cite le document mot pour mot. Lève `DoclingUnavailable` si `docling-core` n'est pas installé."""
+    try:
+        from docling_core.types.doc import DocItemLabel, DoclingDocument, TableCell, TableData
+    except ImportError as exc:
+        raise DoclingUnavailable(str(exc)) from exc
+    document = DoclingDocument(name="document")
+    block: list[str] = []
+    code: list[str] | None = None
+
+    def flush() -> None:
+        text = "\n".join(block).strip()
+        block.clear()
+        if not text:
+            return
+        lines = text.splitlines()
+        if _is_table(text):
+            rows = _table_rows(text)
+            width = max((len(row) for row in rows), default=0)
+            if rows and width:
+                cells = [
+                    TableCell(
+                        text=(row[c] if c < len(row) else ""),
+                        start_row_offset_idx=r,
+                        end_row_offset_idx=r + 1,
+                        start_col_offset_idx=c,
+                        end_col_offset_idx=c + 1,
+                        column_header=r == 0,
+                    )
+                    for r, row in enumerate(rows)
+                    for c in range(width)
+                ]
+                document.add_table(data=TableData(table_cells=cells, num_rows=len(rows), num_cols=width))
+                return
+        if _LIST_ITEM.match(lines[0]):
+            group = document.add_list_group()
+            items: list[tuple[bool, str, str]] = []
+            for line in lines:
+                match = _LIST_ITEM.match(line)
+                if match:
+                    items.append((bool(match.group(2)), match.group(1) or match.group(2), match.group(3).strip()))
+                elif items:  # suite d'un élément sur la ligne suivante
+                    enumerated, marker, body = items[-1]
+                    items[-1] = (enumerated, marker, f"{body} {line.strip()}")
+            for enumerated, marker, body in items:
+                document.add_list_item(text=body, enumerated=enumerated, marker=marker, parent=group)
+            return
+        document.add_text(label=DocItemLabel.TEXT, text=text)
+
+    for line in markdown.splitlines():
+        if _FENCE.match(line.strip()):
+            if code is None:
+                flush()
+                code = []
+            else:
+                document.add_code(text="\n".join(code))
+                code = None
+            continue
+        if code is not None:
+            code.append(line)
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            flush()
+            document.add_heading(heading.group(2).strip(), level=len(heading.group(1)))
+        elif not line.strip():
+            flush()
+        else:
+            block.append(line)
+    if code:
+        document.add_code(text="\n".join(code))
+    flush()
+    return document
+
+
+def markdown_pieces(markdown: str) -> list[dict]:
+    """Passages d'un texte Markdown, découpé par Docling d'après sa structure. Lève
+    `DoclingUnavailable` si Docling n'est pas installé."""
+    return docling_pieces(markdown_document(markdown))
+
+
+@lru_cache(maxsize=1)
 def _docling_chunker() -> Any:
     """Découpeur de Docling, réglé pour des passages de la taille de `CHUNK_CHARS`.
 
@@ -327,21 +446,17 @@ def docling_pieces(document: Any) -> list[dict]:
 
 
 def _docling_to_markdown(settings: Settings, filename: str, data: bytes) -> tuple[str, dict]:
-    converter = _docling_converter(settings.qa_ocr, settings.qa_ocr_languages)
-    from docling.datamodel.base_models import DocumentStream
-
-    result = converter.convert(DocumentStream(name=filename, stream=io.BytesIO(data)))
-    document = result.document
+    """Lecture par Docling : les PDF par ses modèles locaux, les autres formats sans modèle."""
+    if filename.lower().endswith(".pdf"):
+        converter = _docling_converter(settings.qa_ocr, settings.qa_ocr_languages)
+    else:
+        converter = _structure_converter()
+    document = _convert(converter, filename, data)
     markdown = document.export_to_markdown(image_placeholder="")
     info = {
         "pages": len(getattr(document, "pages", None) or {}),
         "tables": len(getattr(document, "tables", None) or []),
-        "pieces": [],
     }
-    try:
-        info["pieces"] = docling_pieces(document)
-    except Exception as exc:  # noqa: BLE001 - sans le découpeur de Docling, le Markdown est découpé ici
-        log.warning("Découpage par Docling impossible pour %s (%s: %s).", filename, type(exc).__name__, " ".join(str(exc).split())[:300])
     return markdown, info
 
 
@@ -352,21 +467,35 @@ def _pdf_pages(data: bytes) -> tuple[int, int]:
 
         pages = PdfReader(io.BytesIO(data)).pages
         return len(pages), sum(1 for page in pages if not (page.extract_text() or "").strip())
-    except Exception:  # noqa: BLE001 - simple décompte : Docling dira si le fichier est illisible
+    except Exception:  # noqa: BLE001 - simple décompte : le lecteur dira si le fichier est illisible
         return 0, 0
 
 
-def read_document(settings: Settings, filename: str, data: bytes) -> tuple[str, dict]:
+def _pieces_of(filename: str, markdown: str) -> list[dict]:
+    """Passages du Markdown par le découpeur de Docling ; vide s'il n'est pas disponible ou échoue."""
+    try:
+        return markdown_pieces(markdown)
+    except DoclingUnavailable:
+        return []
+    except Exception as exc:  # noqa: BLE001 - le Markdown reste découpable ici
+        log.warning("Découpage par Docling impossible pour %s (%s: %s).", filename, type(exc).__name__, " ".join(str(exc).split())[:300])
+        return []
+
+
+def read_document(settings: Settings, filename: str, data: bytes, cache: Any = None) -> tuple[str, dict]:
     """Texte Markdown d'un document et la façon dont il a été lu.
 
-    Rend `(texte, {"reader": "docling" | "simple", "ocr": bool, "pages", "tables", "fallback", "pieces"})`.
-    `fallback` dit pourquoi la lecture simple a remplacé Docling ; `pieces` porte les passages
-    découpés par Docling (vide sinon : `chunk_document` découpe alors le Markdown). Lève
+    Rend `(texte, {"reader": "model" | "docling" | "simple", "ocr", "pages", "tables", "fallback",
+    "pieces", "usage", ...})`. `fallback` dit pourquoi la lecture simple a remplacé le lecteur
+    prévu ; `pieces` porte les passages découpés par Docling (vide s'il n'est pas disponible :
+    `chunk_document` découpe alors le Markdown) ; `usage` compte les tokens du modèle de lecture.
+    `cache` garde les lots de pages déjà transcrits d'un PDF (`qa_pdf.TextCache`). Lève
     `DocumentError` si le document est illisible, vide ou trop long."""
     name = filename.lower()
-    meta: dict = {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": []}
+    meta: dict = {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": [], "usage": {}}
     scanned = 0
-    if name.endswith(".pdf"):
+    is_pdf = name.endswith(".pdf")
+    if is_pdf:
         meta["pages"], scanned = _pdf_pages(data)
         if meta["pages"] > settings.qa_max_pages:
             raise DocumentError(
@@ -374,13 +503,21 @@ def read_document(settings: Settings, filename: str, data: bytes) -> tuple[str, 
                 "Chargez-le en plusieurs parties."
             )
     text = ""
-    if settings.qa_docling and name.endswith(DOCLING_EXTENSIONS):
+    if is_pdf and settings.qa_pdf_reader == "model":
+        from . import qa_pdf
+
+        try:
+            text, info = qa_pdf.read_pdf(settings, filename, data, cache)
+            meta.update(reader="model", pages=info["pages"], usage=info.pop("usage", {}), model=info)
+        except qa_pdf.PdfReadError as exc:
+            meta["fallback"] = str(exc)
+        if meta["reader"] == "model" and len(text.strip()) < 40:
+            raise DocumentError(f"Le document « {filename} » ne contient pas de texte lisible.")
+    elif settings.qa_docling and name.endswith(DOCLING_EXTENSIONS) or is_pdf and settings.qa_pdf_reader == "docling":
         try:
             text, info = _docling_to_markdown(settings, filename, data)
-            meta.update(
-                reader="docling", pages=info["pages"] or meta["pages"], tables=info["tables"], pieces=info.get("pieces") or []
-            )
-            meta["ocr"] = bool(settings.qa_ocr and scanned)
+            meta.update(reader="docling", pages=info["pages"] or meta["pages"], tables=info["tables"])
+            meta["ocr"] = bool(is_pdf and settings.qa_ocr and scanned)
         except DoclingUnavailable:
             meta["fallback"] = "Docling n'est pas installé sur ce worker"
         except Exception as exc:  # noqa: BLE001 - un document que Docling refuse reste lisible simplement
@@ -391,9 +528,12 @@ def read_document(settings: Settings, filename: str, data: bytes) -> tuple[str, 
                 f"Le document « {filename} » ne contient pas de texte lisible"
                 + (", même par reconnaissance de caractères." if settings.qa_ocr else " (reconnaissance de caractères désactivée).")
             )
-    if meta["reader"] != "docling":
+    if meta["reader"] == "simple":
         text = _simple_text(filename, data)
-    return _finish(filename, text), meta
+    text = _finish(filename, text)
+    if settings.qa_docling:
+        meta["pieces"] = _pieces_of(filename, text)
+    return text, meta
 
 
 # -- sections -------------------------------------------------------------------

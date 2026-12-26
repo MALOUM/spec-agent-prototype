@@ -109,4 +109,14 @@ Livrable intermédiaire après la phase 5 : pgvector et les deux modes d'extract
 - [x] T045 Tests (`tests/test_qa_extract.py`, `tests/test_qa_ingest.py`, `tests/test_qa_store.py`, API, écran), faux modèle, parcours de la pile, README
 - [ ] T046 Mesurer avec un vrai modèle sur de vraies spécifications (rappel avec une et deux lectures, recherche avec et sans phrase de contexte, coût)
 
+## Phase 10 : amendement du 2026-12-26 (PDF transcrits par un modèle, découpage structurel pour tous)
+
+- [x] T047 Fichiers joints à un appel (`files` de `index._complete`, bloc `file`, contenu absent des traces)
+- [x] T048 Lecture des PDF par lots de pages : `src/spec_agent/qa_pdf.py`, prompt `qa-pdf-read`, réglages `QA_PDF_READER`, `LLM_MODEL_READER`, `QA_PDF_BATCH_PAGES`, alias `spec-reader` de la passerelle
+- [x] T049 Lots gardés sur S3 (`documents/<doc>/pdf/`), tokens de lecture comptés dans la tâche, repli sur la lecture simple, dans `src/spec_agent/qa.py` et `qa_docs.py`
+- [x] T050 Découpage de tous les documents par le `HybridChunker` depuis leur Markdown (`qa_docs.markdown_document`, `markdown_pieces`)
+- [x] T051 Docling sans modèle dans les dépendances de base, lecteur de PDF local en option (`WITH_DOCLING=false` par défaut), `pyproject.toml`, `Dockerfile`, `docker-compose.yml`
+- [x] T052 Tests (`tests/test_qa_pdf.py`, lecture et ingestion), faux modèle, parcours de la pile, écran, README, `.env.example`
+- [ ] T053 Essayer la transcription avec un vrai modèle sur de vrais PDF (tableaux, pages numérisées, long document) par OpenRouter puis par Bedrock
+
 Écart : la colonne `context` est ajoutée dans la migration `0004_qa_chunks` elle-même, pas dans une migration suivante, parce que cette migration n'est encore sur aucune base (PR 12 non fusionnée). Une base où `0004` a déjà été appliquée depuis cette branche doit la rejouer (`alembic downgrade 0003_qa` puis `upgrade head`).

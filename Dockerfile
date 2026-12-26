@@ -17,11 +17,12 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install .
 
-# Agent QA : Docling lit les PDF, Word, PowerPoint et HTML avec leur structure et leurs tableaux,
-# RapidOCR lit les pages numérisées. Torch est pris en version CPU (pas de GPU dans la pile) et
-# les modèles sont téléchargés ici : le worker n'a rien à télécharger à l'exécution.
-# `--build-arg WITH_DOCLING=false` donne une image légère, qui lit les documents plus simplement.
-ARG WITH_DOCLING=true
+# Agent QA : par défaut, les PDF sont transcrits par le modèle de lecture, et l'image n'embarque
+# ni torch ni modèles. `--build-arg WITH_DOCLING=true` ajoute le lecteur de PDF local de Docling
+# (mise en page, tableaux, RapidOCR pour les pages numérisées), pour `QA_PDF_READER=docling` :
+# les PDF ne quittent alors pas le worker. Torch est pris en version CPU et les modèles sont
+# téléchargés ici : rien à télécharger à l'exécution. L'image pèse alors plusieurs gigaoctets.
+ARG WITH_DOCLING=false
 ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4
 RUN if [ "$WITH_DOCLING" = "true" ]; then \
       pip install --extra-index-url https://download.pytorch.org/whl/cpu ".[docling]" \

@@ -76,7 +76,7 @@ def test_ingestion_situates_every_chunk_once_and_counts_the_tokens(campaign, mon
     assert all(chunk.context.startswith("Passage situé dans « ") for chunk in index.chunks)
     assert index.usage.get("inputTokens", 0) > 0
     ingest = storage.get_json("qa/c1/ingest.json")
-    assert ingest["situated"] == ingest["chunks"] == len(index.chunks) and ingest["chunkers"] == {"spec.md": "simple", "securite.md": "simple"}
+    assert ingest["situated"] == ingest["chunks"] == len(index.chunks) and ingest["chunkers"] == {"spec.md": "docling", "securite.md": "docling"}
     saved = storage.get_json("qa/c1/documents/spec/contexts.json")["contexts"]
     assert set(saved) == {chunk.key for chunk in index.chunks if chunk.doc_id == "spec"}
     # Les passages en base portent la phrase, et la recherche par les mots la trouve.
@@ -196,7 +196,7 @@ def test_a_document_read_by_docling_keeps_its_chunks_and_another_is_cut_here(cam
         {"headings": ["Portail client", "Virements"], "text": "Un virement est plafonné à 3 000 euros par jour."},
     ]
 
-    def fake_read(_settings, filename, data):
+    def fake_read(_settings, filename, data, cache=None):
         if filename == "spec.md":
             return SPEC, {"reader": "docling", "ocr": False, "pages": 2, "tables": 0, "fallback": "", "pieces": pieces}
         return CONTEXT, {"reader": "simple", "ocr": False, "pages": 0, "tables": 0, "fallback": "", "pieces": []}
@@ -210,7 +210,7 @@ def test_a_document_read_by_docling_keeps_its_chunks_and_another_is_cut_here(cam
     assert meta["chunker"] == "docling" and "pieces" not in meta and storage.get_json("qa/c1/documents/ctx/meta.json")["chunker"] == "simple"
     assert storage.get_json("qa/c1/ingest.json")["chunkers"] == {"spec.md": "docling", "securite.md": "simple"}
     # Nouvelle tâche : le document n'est pas relu, ses passages découpés par Docling sont repris.
-    monkeypatch.setattr(qa, "read_document", lambda *a: pytest.fail("document déjà lu"))
+    monkeypatch.setattr(qa, "read_document", lambda *a, **k: pytest.fail("document déjà lu"))
     again = qa.ingest_documents(settings, storage, "c1", documents)
     assert [chunk.text for chunk in again.chunks] == [chunk.text for chunk in index.chunks]
 

@@ -45,6 +45,7 @@ function DocumentsTab({ campaign }: { campaign: CampaignDetail }) {
             <li key={document.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-sm">
               <span className="min-w-0 truncate font-medium">{document.filename}</span>
               <span className="flex flex-wrap items-center gap-2 text-muted">
+                {readers[document.filename] === "model" && <Badge tone="neutral">Transcrit par le modèle</Badge>}
                 {readers[document.filename] === "docling" && <Badge tone="neutral">Lu par Docling</Badge>}
                 {scanned.includes(document.filename) && <Badge tone="warn">Pages numérisées (OCR)</Badge>}
                 {formatBytes(document.size)} · {formatDateTime(document.added_at)}

@@ -27,7 +27,8 @@ Règles : toute requête filtre sur `campaign_id` ; les passages d'un document s
 ## Fichiers S3 d'une campagne
 
 - Inchangés : `documents/<doc>/text.md`, `documents/<doc>/sections.json`, `requirements.json`, `tests/<EX>.json`, `extract/…`.
-- Ajouté dans `documents/<doc>/meta.json` : `reader` (`docling` ou `simple`), `chunker` (`docling` ou `simple`), `ocr` (booléen), `pages`, `tables`, `fallback`.
+- Ajouté dans `documents/<doc>/meta.json` : `reader` (`model`, `docling` ou `simple`), `chunker` (`docling` ou `simple`), `ocr` (booléen), `pages`, `tables`, `fallback`, et pour un PDF transcrit par le modèle `model` (`batches`, `calls`, `cached`, `split`, `cut`, `unmarked`).
+- Ajouté : `documents/<doc>/pdf/<première>-<dernière>-<empreinte>.md`, un fichier par lot de pages transcrit par le modèle.
 - Ajouté : `documents/<doc>/pieces.json` (passages découpés par Docling : titres et texte) et `documents/<doc>/contexts.json` (phrase de contexte de chaque passage, par empreinte du passage sans la phrase).
 - Ajouté : `ingest.json` (mode de recherche, nombre de passages, passages situés, lecteur et découpeur de chaque document, documents lus par OCR), lu par l'API qui ne lit pas la table des passages.
 - Plus écrits : `index/chunks.json`, `index/embeddings.npy` (encore lus par l'API pour le résumé des anciennes campagnes).
@@ -54,7 +55,10 @@ Ajoutés : `extraction_mode`, `extraction_groups`, `recovered`, `merged`, `extra
 | `QA_CONTEXT_MAX_CHARS` | `250000` | Taille jusqu'à laquelle le document entier est joint à chaque partie |
 | `QA_EXTRACT_PASSES` | `2` | Lectures indépendantes de chaque partie (1 à 4) |
 | `QA_CHUNK_CONTEXT` | `true` | Phrase de contexte écrite pour chaque passage à l'ingestion |
-| `QA_DOCLING` | `true` | Lecture par Docling (sinon lecture simple) |
+| `QA_PDF_READER` | `model` | Lecteur des PDF : `model`, `docling` ou `simple` |
+| `LLM_MODEL_READER` | `LLM_MODEL` | Modèle qui transcrit les PDF (alias `spec-reader`) |
+| `QA_PDF_BATCH_PAGES` | `10` | Pages d'un PDF confiées à un appel |
+| `QA_DOCLING` | `true` | Structure par Docling, sans modèle : Word, PowerPoint, HTML, découpage de tous les documents |
 | `QA_OCR` | `true` | Reconnaissance de caractères |
 | `QA_OCR_LANGUAGES` | `fr,en` | Langues de l'OCR |
-| `QA_MAX_PAGES` | `500` | Pages lues par document |
+| `QA_MAX_PAGES` | `300` | Pages lues par document |

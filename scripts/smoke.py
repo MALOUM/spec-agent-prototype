@@ -160,6 +160,8 @@ def agent_qa(call) -> None:
     assert detail["summary"].get("extraction_mode") == "single_pass", "un document court doit être lu en un seul passage"
     assert detail["summary"].get("passages", 0) > 0, "aucun passage enregistré en base"
     assert detail["summary"].get("situated", 0) > 0, "aucun passage n'a reçu sa phrase de contexte"
+    chunkers = detail["summary"].get("chunkers") or {}
+    assert chunkers and set(chunkers.values()) == {"docling"}, f"documents Markdown non découpés par Docling : {chunkers}"
 
     chosen = [r["id"] for r in requirements[:2]]
     call("POST", f"/qa/campaigns/{campaign['id']}/generate", 202, json={"requirement_ids": chosen, "instructions": ""})
@@ -198,7 +200,8 @@ def agent_qa(call) -> None:
         f"{summary['merged']} doublon(s) réuni(s), {summary['requirements']} exigences"
     )
 
-    # PDF avec un tableau : lu par Docling (image Docker par défaut), sinon par la lecture simple.
+    # PDF avec un tableau : transcrit par le modèle de lecture (réglage par défaut), découpé par Docling.
+    # EXPECT_PDF_READER=docling ou simple quand la pile est lancée avec un autre QA_PDF_READER.
     upload_pdf = call("PUT", "/qa/uploads/document", 201, params={"filename": "regles.pdf"}, content=QA_PDF).json()
     pdf = call("POST", "/qa/campaigns", 201, json={"name": "Parcours QA PDF", "spec": upload_pdf, "context": []}).json()
     summary = wait(pdf["id"], "extraction sur un PDF")["summary"]
@@ -210,9 +213,10 @@ def agent_qa(call) -> None:
         f"{summary['passages']} passages"
     )
     assert summary["requirements"] > 0 and summary["passages"] > 0 and quotes.strip(), "PDF non lu"
-    if os.environ.get("EXPECT_DOCLING", "1") != "0" and reader != "docling":
-        sys.exit(f"ÉCHEC : PDF lu par « {reader} » au lieu de Docling (image construite sans Docling ? EXPECT_DOCLING=0 pour l'accepter)")
-    if os.environ.get("EXPECT_DOCLING", "1") != "0" and chunker != "docling":
+    expected = os.environ.get("EXPECT_PDF_READER", "model")
+    if reader != expected:
+        sys.exit(f"ÉCHEC : PDF lu par « {reader} » au lieu de « {expected} » (voir les journaux du worker ; EXPECT_PDF_READER pour un autre lecteur)")
+    if chunker != "docling":
         sys.exit(f"ÉCHEC : PDF découpé par « {chunker} » au lieu du découpeur de Docling (voir les journaux du worker)")
     call("DELETE", f"/qa/campaigns/{pdf['id']}", 204)
     call("GET", f"/qa/campaigns/{pdf['id']}", 404)
