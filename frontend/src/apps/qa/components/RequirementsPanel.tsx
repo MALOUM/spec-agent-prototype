@@ -31,7 +31,8 @@ function CoverageBadge({ requirement }: { requirement: Requirement }) {
 }
 
 function Details({ requirement }: { requirement: Requirement }) {
-  const { source, refinement } = requirement;
+  const { refinement } = requirement;
+  const sources = requirement.sources?.length ? requirement.sources : [requirement.source];
   return (
     <div className="space-y-4 border-t border-line bg-raised/30 px-5 py-4 text-sm sm:pl-14">
       {requirement.criteria.length > 0 && (
@@ -52,20 +53,29 @@ function Details({ requirement }: { requirement: Requirement }) {
       )}
       <section>
         <h4 className="text-xs font-medium tracking-wide text-faint uppercase">Source dans la spécification</h4>
-        <p className="mt-1.5 text-muted">
-          {source.filename}
-          {source.section_title && ` · ${source.section_title}`}
-        </p>
-        {source.quote && (
-          <blockquote className="mt-1.5 flex gap-2 border-l-2 border-line pl-3 text-muted italic">
-            <Quote className="mt-0.5 size-3.5 shrink-0 text-faint" aria-hidden />
-            <span>
-              {source.quote}
-              {!source.quote_found && (
-                <span className="ml-2 not-italic text-warn">(citation non retrouvée mot pour mot dans le document)</span>
-              )}
-            </span>
-          </blockquote>
+        {sources.map((item) => (
+          <div key={`${item.doc_id}-${item.section_id}-${item.quote}`} className="mt-1.5">
+            <p className="text-muted">
+              {item.filename}
+              {item.section_title && ` · ${item.section_title}`}
+            </p>
+            {item.quote && (
+              <blockquote className="mt-1.5 flex gap-2 border-l-2 border-line pl-3 text-muted italic">
+                <Quote className="mt-0.5 size-3.5 shrink-0 text-faint" aria-hidden />
+                <span>
+                  {item.quote}
+                  {!item.quote_found && (
+                    <span className="ml-2 not-italic text-warn">(citation non retrouvée mot pour mot dans le document)</span>
+                  )}
+                </span>
+              </blockquote>
+            )}
+          </div>
+        ))}
+        {sources.length > 1 && (
+          <p className="mt-2 text-xs text-faint">
+            Cette règle est énoncée à {sources.length} endroits de la spécification : elle n'est comptée qu'une fois.
+          </p>
         )}
       </section>
       {refinement && (

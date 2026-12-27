@@ -7,6 +7,7 @@ valeur : seul le câblage (outils, citations, Mermaid, assemblage) est exercé.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -27,6 +28,29 @@ def _text(content) -> str:
     if isinstance(content, list):
         return "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
     return ""
+
+
+def read_pdf(messages: list[dict], user_text: str) -> str:
+    """Agent QA : transcription simulée d'un PDF joint. Le texte est repris des opérateurs `Tj`
+    du fichier (PDF de test, non compressé) : le premier fait le titre, les autres des paragraphes,
+    le tout sous la marque de la première page demandée."""
+    data = b""
+    for message in messages:
+        content = message.get("content")
+        for part in content if isinstance(content, list) else []:
+            if isinstance(part, dict) and part.get("type") == "file":
+                encoded = str((part.get("file") or {}).get("file_data") or "")
+                data = base64.b64decode(encoded.split("base64,", 1)[-1] or b"")
+    asked = re.search(r"Transcris (?:la page|les pages) (\d+)", user_text) or re.search(r"contient (?:la page|les pages) (\d+)", user_text)
+    page = asked.group(1) if asked else "1"
+    texts = [
+        re.sub(r"\\(.)", r"\1", raw.decode("cp1252", "replace")).strip()
+        for raw in re.findall(rb"\(((?:\\.|[^\\)])*)\)\s*Tj", data)
+    ]
+    texts = [text for text in texts if text]
+    if not texts:
+        return f"<<<PAGE {page}>>>\n## Document simulé\n\nTexte simulé de la page {page}, transcrit par le faux modèle de lecture."
+    return f"<<<PAGE {page}>>>\n## {texts[0]}\n\n" + "\n\n".join(texts[1:])
 
 
 CHANGE_WORDS = re.compile(r"détaill|réécri|reecri|ajoute|modifi|corrige|restructur|complète|complete", re.IGNORECASE)
@@ -66,6 +90,8 @@ def decide_qa(messages: list[dict], system_text: str, user_text: str) -> dict | 
     """Agent QA : exigences, affinage, recherche, points à couvrir et cas de test simulés."""
     last_user = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
     head = system_text.lstrip()
+    if head.startswith("Tu transcris en Markdown des pages d'un document PDF"):
+        return {"text": read_pdf(messages, user_text)}
     if head.startswith("Tu es analyste de test. Tu relèves"):
         items = []
         for section_id, title, body in re.findall(r'<section id="([^"]+)" titre="([^"]*)">\n(.*?)\n</section>', user_text, re.DOTALL):
@@ -85,7 +111,40 @@ def decide_qa(messages: list[dict], system_text: str, user_text: str) -> dict | 
                         "note": "",
                     }
                 )
+            # Lecture suivante de la même portion : une règle de plus, appuyée sur une autre phrase
+            # de la section quand celle-ci est assez longue (ce qu'une relecture retrouve).
+            if "Lecture indépendante n°" in user_text and len(words) >= 16:
+                items.append(
+                    {
+                        "titre": f"{title[:40]} (3)",
+                        "enonce": f"Le système applique la règle simulée 3 de la section « {title} ».",
+                        "type": "regle_metier",
+                        "priorite": "basse",
+                        "criteres": [],
+                        "section": section_id,
+                        "extrait": " ".join(words[8:16]),
+                        "testable": True,
+                        "note": "",
+                    }
+                )
         return {"text": json.dumps({"exigences": items})}
+    if head.startswith("Tu prépares les passages d'un document"):
+        # Phrase de contexte de chaque passage : son chemin de titres dans le document.
+        passages = re.findall(r'<passage n="(\d+)" titres="([^"]*)">', user_text)
+        return {
+            "text": json.dumps(
+                {"contextes": [{"n": int(n), "contexte": f"Passage situé dans « {titles} » du document."} for n, titles in passages]}
+            )
+        }
+    if head.startswith("Tu es analyste de test. Une longue spécification"):
+        # Consolidation : dans un groupe, deux énoncés égaux à la mention « (rappel) » près sont la même règle.
+        fusions = []
+        for group in re.findall(r"<groupe>\n(.*?)\n</groupe>", user_text, re.DOTALL):
+            same: dict[str, list[int]] = {}
+            for number, statement in re.findall(r'<exigence n="(\d+)"[^>]*>\nTitre : .*?\nÉnoncé : (.*?)\n</exigence>', group, re.DOTALL):
+                same.setdefault(statement.replace(" (rappel)", ""), []).append(int(number))
+            fusions += [{"garder": numbers[0], "fusionner": numbers} for numbers in same.values() if len(numbers) > 1]
+        return {"text": json.dumps({"fusions": fusions})}
     if head.startswith("Tu es analyste de test. Tu affines"):
         ids = re.findall(r'<exigence id="([^"]+)">', user_text)
         decisions = [

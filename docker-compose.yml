@@ -19,12 +19,31 @@ x-app-env: &app-env
   LLM_MODEL: openai/spec-writer
   LLM_MODEL_INDEX: openai/spec-indexer
   LLM_MODEL_REVIEW: openai/spec-reviewer
+  LLM_MODEL_READER: openai/spec-reader
   # Agent QA : alias d'embeddings de la passerelle, seulement si EMBEDDING_MODEL est renseigné
   # (sinon la recherche dans les documents reste lexicale).
   EMBEDDING_MODEL: ${EMBEDDING_MODEL:+openai/spec-embedder}
+  # Agent QA : passages des documents dans pgvector (base de l'application), taille sous laquelle
+  # la spécification est lue en un seul appel, et taille jusqu'à laquelle le document entier est
+  # joint à chaque partie d'une lecture par parties.
+  QA_DATABASE_URL: ${QA_DATABASE_URL:-postgresql://specagent:specagent@postgres:5432/specagent}
+  QA_SINGLE_PASS_MAX_CHARS: ${QA_SINGLE_PASS_MAX_CHARS:-40000}
+  QA_CONTEXT_MAX_CHARS: ${QA_CONTEXT_MAX_CHARS:-250000}
+  # Lectures indépendantes de chaque partie, et phrase de contexte écrite pour chaque passage.
+  QA_EXTRACT_PASSES: ${QA_EXTRACT_PASSES:-2}
+  QA_CHUNK_CONTEXT: ${QA_CHUNK_CONTEXT:-true}
+  # Lecteur des PDF : « model » (transcription par le modèle de lecture, par lots de pages),
+  # « docling » (modèles locaux, image construite avec WITH_DOCLING=true) ou « simple ».
+  QA_PDF_READER: ${QA_PDF_READER:-model}
+  QA_PDF_BATCH_PAGES: ${QA_PDF_BATCH_PAGES:-10}
+  QA_DOCLING: ${QA_DOCLING:-true}
+  QA_OCR: ${QA_OCR:-true}
+  QA_OCR_LANGUAGES: ${QA_OCR_LANGUAGES:-fr,en}
+  QA_MAX_PAGES: ${QA_MAX_PAGES:-300}
   LLM_MODEL_LABEL: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
   LLM_MODEL_INDEX_LABEL: ${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
   LLM_MODEL_REVIEW_LABEL: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
+  LLM_MODEL_READER_LABEL: ${LLM_MODEL_READER:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
   REVIEW_REASONING_CITATIONS: ${REVIEW_REASONING_CITATIONS:-low}
   REVIEW_REASONING_COHERENCE: ${REVIEW_REASONING_COHERENCE:-low}
   LLM_API_BASE: http://litellm:4000/v1
@@ -115,8 +134,9 @@ x-hardened: &hardened
   security_opt: ["no-new-privileges:true"]
 
 services:
+  # Image officielle de pgvector : PostgreSQL 15 avec l'extension vector (passages de l'Agent QA).
   postgres:
-    image: postgres:15.6
+    image: pgvector/pgvector:pg15
     command: postgres -c 'max_connections=200'
     environment:
       POSTGRES_USER: hatchet
@@ -181,7 +201,7 @@ services:
 
   # Crée les bases de l'API, de LiteLLM et de Langfuse dans le Postgres partagé (rejouable).
   db-init:
-    image: postgres:15.6
+    image: pgvector/pgvector:pg15
     depends_on:
       postgres:
         condition: service_healthy
@@ -195,7 +215,11 @@ services:
 
   # Crée les buckets S3 de l'agent et de Langfuse (rejouable).
   s3-init:
-    build: .
+    build:
+      context: .
+      args:
+        # « true » : ajoute le lecteur de PDF local de Docling (torch, modèles), pour QA_PDF_READER=docling.
+        WITH_DOCLING: ${WITH_DOCLING:-false}
     image: spec-agent:local
     depends_on:
       s3:
@@ -218,6 +242,7 @@ services:
       UPSTREAM_MODEL_WRITER: ${LLM_MODEL:-anthropic/claude-sonnet-5-5}
       UPSTREAM_MODEL_INDEXER: ${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
       UPSTREAM_MODEL_REVIEWER: ${LLM_MODEL_REVIEW:-${LLM_MODEL_INDEX:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}}
+      UPSTREAM_MODEL_READER: ${LLM_MODEL_READER:-${LLM_MODEL:-anthropic/claude-sonnet-5-5}}
       UPSTREAM_API_KEY: ${LLM_API_KEY:-}
       UPSTREAM_API_BASE: ${LLM_API_BASE:-}
       # Agent QA : modèle d'embeddings, souvent chez un autre fournisseur que le modèle de rédaction.
@@ -378,9 +403,15 @@ services:
     restart: unless-stopped
 
   worker:
-    build: .
+    build:
+      context: .
+      args:
+        # « true » : ajoute le lecteur de PDF local de Docling (torch, modèles), pour QA_PDF_READER=docling.
+        WITH_DOCLING: ${WITH_DOCLING:-false}
     image: spec-agent:local
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       hatchet-token:
         condition: service_completed_successfully
       s3-init:

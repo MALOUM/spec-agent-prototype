@@ -1,0 +1,28 @@
+{
+  "exigences": [
+    {
+      "enonce": "L'utilisateur se connecte avec son adresse électronique et son mot de passe.",
+      "extrait": "L'utilisateur se connecte avec son adresse électronique et son mot de passe"
+    },
+    {
+      "enonce": "Le mot de passe compte au moins 12 caractères.",
+      "extrait": "Le mot de passe compte au moins 12 caractères"
+    },
+    {
+      "enonce": "Après 5 échecs de connexion en 15 minutes, le compte est bloqué pendant 15 minutes.",
+      "extrait": "Après 5 échecs en 15 minutes, le compte est bloqué pendant 15 minutes"
+    },
+    {
+      "enonce": "La session expire après 120 minutes d'inactivité.",
+      "extrait": "La session expire après 120 minutes d'inactivité"
+    },
+    {
+      "enonce": "Un virement est plafonné à 3 000 euros par jour.",
+      "extrait": "Un virement est plafonné à 3 000 euros par jour"
+    },
+    {
+      "enonce": "Au-delà du plafond, la demande de virement est refusée avec le message « Plafond dépassé ».",
+      "extrait": "Au-delà, la demande est refusée avec le message « Plafond dépassé »"
+    }
+  ]
+}

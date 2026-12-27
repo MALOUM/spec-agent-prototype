@@ -6,7 +6,7 @@ import { errorMessage } from "../../../lib/api";
 import { cn } from "../../../lib/cn";
 import { formatBytes } from "../../../lib/format";
 import { qaApi } from "../api";
-import { DOCUMENT_TYPES, MAX_DOCUMENT_MB } from "../labels";
+import { DOCUMENT_TYPES, DOCUMENT_TYPES_LABEL, MAX_DOCUMENT_MB } from "../labels";
 import type { UploadedDocument } from "../types";
 
 /**
@@ -36,7 +36,7 @@ export function DocumentDrop({
     for (const file of files.slice(0, Math.max(room, 0))) {
       const name = file.name.toLowerCase();
       if (!DOCUMENT_TYPES.some((extension) => name.endsWith(extension))) {
-        setError(`« ${file.name} » : format non pris en charge. Formats lus : Markdown, texte, Word (.docx), PDF.`);
+        setError(`« ${file.name} » : format non pris en charge. Formats lus : ${DOCUMENT_TYPES_LABEL}.`);
         continue;
       }
       if (file.size > MAX_DOCUMENT_MB * 1024 * 1024) {
@@ -102,7 +102,7 @@ export function DocumentDrop({
           <UploadIcon className="size-6 text-faint" aria-hidden />
           <p className="mt-2 font-medium">{label}</p>
           <p className="mt-0.5 text-sm text-muted">
-            Markdown, texte, Word (.docx) ou PDF, {MAX_DOCUMENT_MB} Mo au plus{max > 1 ? ` · ${max} documents au plus` : ""}
+            {DOCUMENT_TYPES_LABEL}, {MAX_DOCUMENT_MB} Mo au plus{max > 1 ? ` · ${max} documents au plus` : ""}
           </p>
           {progress === null ? (
             <Button className="mt-3" size="sm" onClick={() => input.current?.click()}>

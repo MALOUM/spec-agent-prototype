@@ -17,3 +17,8 @@ for name in specagent litellm langfuse; do
     echo "base $name déjà présente"
   fi
 done
+
+# Agent QA : les passages des documents sont rangés dans pgvector. L'extension se crée avec le
+# compte administrateur ; la table, elle, vient des migrations de l'API.
+psql -v ON_ERROR_STOP=1 -h postgres -U "$POSTGRES_USER" -d specagent -c "CREATE EXTENSION IF NOT EXISTS vector"
+echo "extension vector présente dans specagent"

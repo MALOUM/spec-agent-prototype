@@ -1,7 +1,7 @@
 # Passerelle LiteLLM : tous les appels au modèle de l'agent passent par ici.
 #
-# Le worker ne connaît que trois alias, un par usage. Le vrai modèle derrière chacun se règle dans
-# `.env` (LLM_MODEL, LLM_MODEL_INDEX, LLM_MODEL_REVIEW) sans toucher au code. La clé du fournisseur
+# Le worker ne connaît que des alias, un par usage. Le vrai modèle derrière chacun se règle dans
+# `.env` (LLM_MODEL, LLM_MODEL_INDEX, LLM_MODEL_REVIEW, LLM_MODEL_READER) sans toucher au code. La clé du fournisseur
 # reste dans ce service : le worker n'a que la clé du proxy.
 model_list:
   - model_name: spec-writer # rédaction des sections, cohérence, vue d'ensemble
@@ -17,6 +17,11 @@ model_list:
   - model_name: spec-reviewer # contrôle des citations
     litellm_params:
       model: os.environ/UPSTREAM_MODEL_REVIEWER
+      api_key: os.environ/UPSTREAM_API_KEY
+      api_base: os.environ/UPSTREAM_API_BASE
+  - model_name: spec-reader # Agent QA : transcription des PDF (le modèle doit accepter les PDF en entrée)
+    litellm_params:
+      model: os.environ/UPSTREAM_MODEL_READER
       api_key: os.environ/UPSTREAM_API_KEY
       api_base: os.environ/UPSTREAM_API_BASE
   - model_name: spec-embedder # Agent QA : vecteurs de la recherche dans les documents (facultatif)
